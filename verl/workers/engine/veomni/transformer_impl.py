@@ -42,6 +42,7 @@ from verl.utils.ulysses import (
     set_ulysses_sequence_parallel_group,
 )
 from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
+from verl.models.transformers.dflash import apply_dflash_monkey_patch, build_rmpad_loss_mask
 from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
 
 from ..base import BaseEngineCtx, EngineRegistry
@@ -172,6 +173,29 @@ class VeOmniEngine(FSDPEngine):
         if self.enable_routing_replay:
             logger.info("VeOmniEngine: router_replay enabled, mode=%s", self._router_replay_mode)
 
+        # DFlash speculative-decoding draft (optional, gradient-isolated add-on).
+        # All draft logic lives in the model patch (verl/models/transformers/dflash);
+        # the engine only wires in a few generic hooks. The draft is attached as an
+        # FSDP-wrapped submodule of self.module, so its state (active flag, packed
+        # inputs, helper methods) lives on the module instance, not the engine.
+        self.dflash_config = getattr(self.model_config, "dflash", None)
+        self._dflash_train_enabled = (
+            self.dflash_config is not None
+            and self.dflash_config.enable
+            and self.dflash_config.enable_train
+            and not self.engine_config.forward_only
+        )
+        self._dflash_num_micro_batches = 1
+        if self._dflash_train_enabled:
+            if self.ulysses_sequence_parallel_size != 1:
+                raise NotImplementedError(
+                    "DFlash RL training currently requires ulysses_parallel_size=1 (Phase 1). "
+                    "Sequence-parallel DFlash is a planned Phase 2 extension."
+                )
+            if not self.use_remove_padding:
+                raise RuntimeError("DFlash RL training requires model.use_remove_padding=True.")
+            logger.info("VeOmniEngine: DFlash draft training enabled (block_size=%d).", self.dflash_config.block_size)
+
     def initialize(self):
         """
         Build the model, optimizer, and learning rate scheduler under VeOmni.
@@ -257,6 +281,52 @@ class VeOmniEngine(FSDPEngine):
 
         return lr_scheduler
 
+    def _dflash_shard_fn(self, transformer):
+        """FSDP2-shard the DFlash draft body to mirror the base model's policy.
+
+        Sharding the draft as its own FSDP unit means FSDP handles gradient
+        reduction across data-parallel ranks (no manual all-reduce needed).
+        Mirrors veomni's ``parallelize_model_fsdp2`` (bf16 params, fp32 reduce).
+        """
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+
+        ps = parallel_state.get_parallel_state()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+        }
+        # The base model is upcast to fp32 + sharded with a bf16 forward / fp32
+        # reduce mixed-precision policy by veomni; match it for the draft.
+        fsdp_kwargs["mp_policy"] = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        transformer = transformer.float()
+        for layer in transformer.layers:
+            fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _build_dflash(self, module, optimizer):
+        """Apply the DFlash model patch and register its dedicated optimizer group.
+
+        The patch attaches an FSDP-sharded ``dflash_draft`` submodule + a wrapped
+        forward that computes the gradient-isolated draft loss. We then add the
+        draft params as a dedicated optimizer group (own lr / weight decay) so the
+        base policy's optimization is untouched.
+        """
+        apply_dflash_monkey_patch(
+            module,
+            self.dflash_config,
+            device=get_device_id(),
+            param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
+            shard_fn=self._dflash_shard_fn,
+        )
+        for group in module.dflash_optimizer_param_groups():
+            optimizer.add_param_group(group)
+        log_gpu_memory_usage("After build DFlash draft", logger=logger)
+
     def _get_model_config_path(self):
         """Return the config path (or PretrainedConfig) for build_foundation_model.
 
@@ -311,6 +381,10 @@ class VeOmniEngine(FSDPEngine):
         if not self.engine_config.forward_only:
             # Initialize optimizer with model parameters and config settings
             optimizer = self._build_optimizer(module)
+            # Build the DFlash draft + dedicated optimizer param group BEFORE the
+            # scheduler so its base lr is tracked by the lr schedule.
+            if self._dflash_train_enabled:
+                self._build_dflash(module, optimizer)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -388,6 +462,9 @@ class VeOmniEngine(FSDPEngine):
         """
         Perform an optimization step using the optimizer.
         """
+        # The DFlash draft is an FSDP-sharded submodule of self.module, so its
+        # gradients are reduce-scattered by FSDP and clipped together with the
+        # base params below -- no manual all-reduce / separate clip needed.
         if hasattr(self.module, "clip_grad_norm_"):
             grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
         else:
@@ -435,6 +512,10 @@ class VeOmniEngine(FSDPEngine):
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
+
+        # Record local micro-batch count so the DFlash branch can normalize its
+        # loss for gradient accumulation (matches SpecForge accumulation_steps).
+        self._dflash_num_micro_batches = max(len(micro_batches), 1)
 
         # Router replay state machine: decide RECORD vs REPLAY for this step.
         # RECORD: R2 compute_log_prob (forward_only=True).
@@ -619,6 +700,12 @@ class VeOmniEngine(FSDPEngine):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
 
+        if self._dflash_train_enabled and hasattr(self.module, "save_dflash_checkpoint"):
+            import os
+
+            # Collective gather inside; only rank 0 writes the files.
+            self.module.save_dflash_checkpoint(os.path.join(local_path, "dflash"))
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
@@ -657,8 +744,15 @@ class VeOmniEngine(FSDPEngine):
         model_type = getattr(self.module.config, "model_type", "default")
         process_func = MOE_PARAM_HANDERS.get(model_type, lambda n, t: iter([(n, t)]))
 
+        # Auxiliary submodules (e.g. the DFlash draft) must not be streamed to the
+        # base rollout model; they are emitted separately via iter_drafter_weights.
+        aux_prefixes = tuple(getattr(self.module, "_aux_module_prefixes", ()))
+        emit_drafter = self._dflash_train_enabled and hasattr(self.module, "iter_drafter_weights")
+
         def param_generator():
             for name, param in params.items():
+                if aux_prefixes and name.startswith(aux_prefixes):
+                    continue
                 unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
 
                 is_expert_layer = "mlp.experts." in name
@@ -680,6 +774,12 @@ class VeOmniEngine(FSDPEngine):
                     else:
                         yield name, unsharded_tensor
 
+            if emit_drafter:
+                # Emit the standalone DFlash drafter weights (base embed/lm_head +
+                # trained draft body), prefixed so the colocate worker routes them
+                # only to the independent vLLM DFlash drafter.
+                yield from self.module.iter_drafter_weights()
+
         # TODO: support VeOmni LoRA
         return param_generator(), None
 
@@ -693,6 +793,8 @@ class EngineEvalModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        if hasattr(self.engine.module, "_dflash_active"):
+            self.engine.module._dflash_active = False
         self.engine.module.train()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -719,6 +821,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        if hasattr(self.engine.module, "_dflash_active"):
+            self.engine.module._dflash_active = True
         # TODO: Switch to eval mode after Integrating the CI environment
         # VeOmni (ref: https://github.com/ByteDance-Seed/VeOmni/pull/421)
         self.engine.module.train()
@@ -847,6 +951,14 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         self._apply_veomni_input_transforms(model_inputs, micro_batch)
 
+        # DFlash: hand the patched base forward the packed per-sample inputs it
+        # needs (the draft branch reads them off the module). Capture hooks
+        # installed by the patch collect the base hidden states during forward,
+        # so no output_hidden_states plumbing is required here. Only active inside
+        # the training context (compute_log_prob runs with _dflash_active=False).
+        if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):
+            self._set_dflash_inputs(micro_batch)
+
         # Activate VeOmni's chunk_logprobs path: ForCausalLMLoss short-circuits
         # to per-token log_probs/entropy on return_log_probs=True. Pass the
         # already-rolled labels as shift_labels so chunk_logprobs skips its
@@ -895,6 +1007,53 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         self._maybe_push_router_replay_state(micro_batch, output_args)
 
         return model_inputs, output_args
+
+    def _set_dflash_inputs(self, micro_batch: TensorDict) -> None:
+        """Stash the packed per-sample inputs the patched forward's draft branch needs.
+
+        The heavy DFlash logic (anchor sampling, masks, loss, metrics) lives in the
+        model patch; here we only marshal the packed ``input_ids``, sample
+        boundaries and a packed response loss-mask off the micro-batch.
+        """
+        input_ids_nested = micro_batch["input_ids"]
+        cu_seqlens = input_ids_nested.offsets()
+        input_ids_flat = input_ids_nested.values()  # (total_nnz,)
+
+        response_mask = micro_batch.get("response_mask", None)
+        if response_mask is None:
+            raise RuntimeError("DFlash requires 'response_mask' in the training micro-batch.")
+        loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+
+        self.module._dflash_inputs = {
+            "input_ids": input_ids_flat,
+            "cu_seqlens": cu_seqlens,
+            "loss_mask": loss_mask_flat,
+        }
+
+    def _maybe_compute_dflash_loss(
+        self, *, raw_output, model_output, output_args, micro_batch: TensorDict, forward_only: bool
+    ):
+        """Read the gradient-isolated DFlash draft loss attached by the model patch.
+
+        The patched base forward computes the draft loss + metrics in-line and
+        stashes them on the output; here we just normalize for gradient
+        accumulation and wrap the metrics. Returns ``None`` when DFlash is
+        disabled or produced no loss this micro-batch.
+        """
+        if forward_only or not self._dflash_train_enabled:
+            return None
+        loss = getattr(raw_output, "dflash_loss", None)
+        if loss is None:
+            return None
+        metrics = getattr(raw_output, "dflash_metrics", {}) or {}
+
+        # Normalize for gradient accumulation across local micro-batches.
+        scaled_loss = loss / self._dflash_num_micro_batches
+
+        from verl.utils.metric import AggregationType, Metric
+
+        metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        return scaled_loss, metric_dict
 
     def _maybe_push_router_replay_state(self, micro_batch: TensorDict, output_args: dict) -> None:
         rr = self._router_replay

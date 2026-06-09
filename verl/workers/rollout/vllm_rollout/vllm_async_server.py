@@ -294,12 +294,31 @@ class vLLMHttpServer:
                     served_model_name = served_model_name.split("/")[-1]
                 args["served_model_name"] = served_model_name
 
-        if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+        mtp_rollout = self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout
+        dflash = getattr(self.config, "dflash", None)
+        dflash_rollout = dflash is not None and dflash.enable and dflash.enable_rollout
+
+        if mtp_rollout and dflash_rollout:
+            raise ValueError("Cannot enable both MTP and DFlash speculative decoding in the rollout simultaneously.")
+
+        if mtp_rollout:
             speculative_config = {
                 "method": self.config.mtp.method,
                 "num_speculative_tokens": self.config.mtp.num_speculative_tokens,
             }
             args["speculative_config"] = speculative_config
+
+        if dflash_rollout:
+            num_spec = dflash.num_speculative_tokens
+            if num_spec is None:
+                num_spec = dflash.block_size - 1
+            if dflash.draft_model_path is None:
+                raise ValueError("dflash.enable_rollout=True requires dflash.draft_model_path to be set.")
+            args["speculative_config"] = {
+                "method": dflash.method,
+                "model": dflash.draft_model_path,
+                "num_speculative_tokens": num_spec,
+            }
 
         if self.config.data_parallel_size > 1:
             assert self.gpus_per_node % self.config.tensor_model_parallel_size == 0, (

@@ -20,7 +20,7 @@ from omegaconf import MISSING
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.disaggregation import DisaggregationConfig
-from verl.workers.config.model import MtpConfig
+from verl.workers.config.model import DFlashConfig, MtpConfig
 
 __all__ = [
     "SamplingConfig",
@@ -276,6 +276,8 @@ class RolloutConfig(BaseConfig):
     enable_sleep_mode: bool = True
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
+
+    dflash: DFlashConfig = field(default_factory=DFlashConfig)
 
     qat: Optional[dict] = None
 

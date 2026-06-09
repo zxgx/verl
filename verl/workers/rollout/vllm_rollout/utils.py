@@ -37,6 +37,11 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
+# Sentinel prefix used by the trainer (DFlashConfig.drafter_weight_prefix) to mark
+# weights destined for the independent vLLM DFlash drafter. Must match the default
+# in verl.workers.config.model.DFlashConfig.
+DFLASH_DRAFTER_WEIGHT_PREFIX = "dflash_drafter."
+
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
 
 
@@ -169,20 +174,26 @@ class vLLMColocateWorkerExtension:
         spec = self.model_runner.vllm_config.speculative_config
         return spec is not None and spec.method == "mtp" and self._get_drafter_model() is not None
 
+    def _use_dflash_drafter_weight_sync(self):
+        """Return whether an independent vLLM DFlash drafter should be synced."""
+        spec = self.model_runner.vllm_config.speculative_config
+        return spec is not None and spec.method == "dflash" and self._get_drafter_model() is not None
+
     def _iter_all_models(self):
         """Yield models that need weight updates.
 
-        Only vLLM MTP drafter sync is supported for now. Independent non-MTP
-        draft models are not compatible with actor weight loading through this path.
+        Supports the vLLM MTP drafter (shares the actor's weight stream) and the
+        independent DFlash drafter (receives prefixed weights routed in
+        ``_update_weights``).
         """
         yield self.model_runner.model
-        if self._use_mtp_drafter_weight_sync():
+        if self._use_mtp_drafter_weight_sync() or self._use_dflash_drafter_weight_sync():
             yield self._get_drafter_model()
 
     def _iter_all_models_with_config(self):
         """Yield (model, model_config) for models that need post-processing."""
         yield self.model_runner.model, self.model_runner.vllm_config.model_config
-        if self._use_mtp_drafter_weight_sync():
+        if self._use_mtp_drafter_weight_sync() or self._use_dflash_drafter_weight_sync():
             draft_cfg = self._get_draft_model_config()
             if draft_cfg is not None:
                 yield self._get_drafter_model(), draft_cfg
@@ -284,8 +295,22 @@ class vLLMColocateWorkerExtension:
                     load_quanted_weights(weights, self.model_runner, is_drafter=True)
             else:
                 logger.info("Loading standard weights (non-FP8, async)")
+                dflash_sync = self._use_dflash_drafter_weight_sync()
+                base_model = self.model_runner.model
                 for model in self._iter_all_models():
-                    model.load_weights(weights)
+                    if not dflash_sync:
+                        model.load_weights(weights)
+                    elif model is base_model:
+                        # Base model must not see the prefixed drafter weights.
+                        model.load_weights(
+                            (n, t) for n, t in weights if not n.startswith(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        )
+                    else:
+                        # Independent DFlash drafter: only prefixed weights, prefix stripped.
+                        plen = len(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        model.load_weights(
+                            (n[plen:], t) for n, t in weights if n.startswith(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        )
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.

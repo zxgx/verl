@@ -1285,6 +1285,20 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
 
+            # Optional auxiliary loss (e.g. DFlash speculative-decoding draft).
+            # No-op by default so the base training path is unchanged.
+            dflash_out = self._maybe_compute_dflash_loss(
+                raw_output=raw_output,
+                model_output=model_output,
+                output_args=output_args,
+                micro_batch=micro_batch,
+                forward_only=forward_only,
+            )
+            if dflash_out is not None:
+                dflash_loss, dflash_metrics = dflash_out
+                loss = loss + dflash_loss
+                metrics.update(dflash_metrics)
+
             output = {
                 "model_output": model_output,
                 "loss": loss.detach().item(),
@@ -1292,6 +1306,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
             }
 
             return loss, output
+
+    def _maybe_compute_dflash_loss(self, **kwargs):
+        """Hook for an auxiliary speculative-decoding loss. Default: disabled."""
+        return None
 
 
 @EngineRegistry.register(model_type="value_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

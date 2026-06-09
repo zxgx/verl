@@ -23,7 +23,86 @@ from verl.utils.fs import copy_to_local
 from verl.utils.import_utils import import_external_libs
 from verl.utils.model import get_generation_config, update_model_config
 
-__all__ = ["HFModelConfig", "MtpConfig"]
+__all__ = ["HFModelConfig", "MtpConfig", "DFlashConfig"]
+
+
+@dataclass
+class DFlashConfig(BaseConfig):
+    """
+    Configuration for the DFlash speculative-decoding draft module.
+
+    DFlash trains a small draft transformer on top of the base policy's hidden
+    states. It is integrated via a model monkey-patch
+    (``verl/models/transformers/dflash``) as an optional, flexible add-on to the
+    RL training loop. The base RL training semantics are never modified: the
+    draft consumes detached base hidden states, embeds noise tokens with the base
+    embedding under ``no_grad``, projects its logits with the base ``lm_head``
+    weight *detached*, and is optimized via a dedicated parameter group -- so its
+    gradients never propagate to the base model. The draft shares (rather than
+    copies) the base ``embed_tokens`` / ``lm_head``; the exported checkpoint
+    assembles a self-contained, vLLM-loadable package from them.
+
+    The design is intentionally generic so the draft architecture / inputs /
+    outputs can be swapped later (e.g. to integrate native MTP heads).
+
+    Three-way enable flags mirror :class:`MtpConfig`:
+        enable: master switch (load/save the draft module).
+        enable_train: compute the DFlash loss and update the draft during RL.
+        enable_rollout: enable DFlash speculative decoding in the rollout engine.
+
+    Draft model:
+        draft_model_path: path to a DFlash draft checkpoint directory. Used both
+            to warm-start training (when provided) and as the vLLM
+            ``speculative_config.model``. Must contain ``config.json`` (with a
+            ``dflash_config`` block) and, optionally, weights. When no weights
+            are present, the draft is randomly initialized for training.
+        draft_config_path: optional explicit path to the draft ``config.json``
+            (defaults to ``draft_model_path``).
+
+    Block / loss hyper-parameters (mirror SpecForge):
+        block_size: speculative block length B. The draft predicts B-1 tokens.
+        num_anchors: max parallel draft blocks sampled per sequence.
+        loss_decay_gamma: exponential per-position loss decay (None disables).
+        loss_coef: scaling factor applied to the DFlash loss before backward.
+        max_grad_norm: gradient clip for the draft parameter group.
+
+    Optimization:
+        lr: learning rate for the dedicated DFlash parameter group.
+        weight_decay: weight decay for the DFlash parameter group.
+
+    vLLM rollout parameters:
+        method: speculative method name ("dflash").
+        num_speculative_tokens: number of draft tokens (defaults to block_size-1).
+
+    Weight sync:
+        drafter_weight_prefix: sentinel prefix used to route draft weights to the
+            vLLM drafter during live weight sync without touching base weights.
+    """
+
+    enable: bool = False
+    enable_train: bool = False
+    enable_rollout: bool = False
+
+    draft_model_path: Optional[str] = None
+    draft_config_path: Optional[str] = None
+
+    block_size: int = 16
+    num_anchors: int = 512
+    loss_decay_gamma: Optional[float] = 7.0
+    loss_coef: float = 1.0
+    max_grad_norm: float = 1.0
+
+    lr: float = 6e-4
+    weight_decay: float = 0.0
+
+    # Optional explicit overrides; otherwise read from the draft config.json.
+    mask_token_id: Optional[int] = None
+    target_layer_ids: Optional[list[int]] = None
+
+    method: str = "dflash"
+    num_speculative_tokens: Optional[int] = None
+
+    drafter_weight_prefix: str = "dflash_drafter."
 
 
 @dataclass
@@ -83,6 +162,7 @@ class HFModelConfig(BaseConfig):
         "local_hf_config_path",
         "local_tokenizer_path",
         "mtp",
+        "dflash",
     }
 
     path: str = MISSING
@@ -144,6 +224,8 @@ class HFModelConfig(BaseConfig):
     architectures: Optional[list[str]] = None
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
+
+    dflash: DFlashConfig = field(default_factory=DFlashConfig)
 
     def __post_init__(self):
         import_external_libs(self.external_lib)

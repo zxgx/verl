@@ -96,6 +96,35 @@ mtp:
   method: mtp
   num_speculative_tokens: 1
 
+# DFlash speculative-decoding draft module (optional add-on)
+dflash:
+
+  _target_: verl.workers.config.DFlashConfig
+
+  enable: False
+  enable_train: False
+  enable_rollout: False
+
+  draft_model_path: null
+  draft_config_path: null
+
+  block_size: 16
+  num_anchors: 512
+  loss_decay_gamma: 7.0
+  loss_coef: 1.0
+  max_grad_norm: 1.0
+
+  lr: 6e-4
+  weight_decay: 0.0
+
+  mask_token_id: null
+  target_layer_ids: null
+
+  method: dflash
+  num_speculative_tokens: null
+
+  drafter_weight_prefix: dflash_drafter.
+
 # LoRA (Low-Rank Adaptation) configuration for parameter-efficient fine-tuning
 lora:
   # LoRA type: "lora", "vlm_lora", "canonical_lora", or "dora"
