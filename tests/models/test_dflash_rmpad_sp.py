@@ -1,0 +1,304 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Correctness tests for the rmpad-native + sequence-parallel DFlash draft training.
+
+These tests target the packed (remove-padding) DFlash training path in
+``verl/models/transformers/dflash/online.py``:
+
+1. ``test_packed_mask_structure`` -- the packed attention mask isolates blocks to
+   their own sample, strictly before the anchor (CPU, no model).
+2. ``test_packed_block_isolation`` -- running the draft on all sampled blocks at
+   once is numerically identical to running each block alone, proving the mask /
+   position-id construction does not leak across blocks or samples (GPU).
+3. ``test_sp_partition_gradient_equivalence`` -- under the anchor-partition SP
+   scheme, ``mean_over_sp(grad(loss_r))`` equals the single-rank full-batch draft
+   gradient, and SP-reduced metrics match the full-batch metrics (multi-GPU).
+
+The SP test simulates FSDP's mean-reduction over the ``dp_shard x sp`` mesh by
+all-reducing the (replicated) draft gradients and dividing by the world size.
+"""
+
+import os
+import socket
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from verl.models.transformers.dflash.dflash_model import DFlashDraftTransformer
+from verl.models.transformers.dflash.online import (
+    _packed_position_ids,
+    create_dflash_sdpa_mask_packed,
+    dflash_train_forward,
+)
+
+MASK_TOKEN_ID = 255
+VOCAB_SIZE = 256
+HIDDEN_SIZE = 64
+BLOCK_SIZE = 4
+
+
+def _make_draft_config():
+    from transformers import Qwen3Config
+
+    config = Qwen3Config(
+        hidden_size=HIDDEN_SIZE,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        vocab_size=VOCAB_SIZE,
+        max_position_embeddings=512,
+        head_dim=16,
+        attention_dropout=0.0,
+    )
+    config.dflash_config = {"target_layer_ids": [0, 1], "mask_token_id": MASK_TOKEN_ID}
+    config.num_target_layers = 2
+    config.block_size = BLOCK_SIZE
+    config._attn_implementation = "sdpa"
+    return config
+
+
+def _build_modules(device, dtype=torch.float32, seed=0):
+    """Build the draft body + a (frozen) shared embedding / lm_head, identically per seed."""
+    torch.manual_seed(seed)
+    config = _make_draft_config()
+    draft = DFlashDraftTransformer(config).to(device=device, dtype=dtype)
+    embed = torch.nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE).to(device=device, dtype=dtype)
+    lm_weight = torch.nn.Parameter(torch.randn(VOCAB_SIZE, HIDDEN_SIZE, device=device, dtype=dtype) * 0.02)
+    n_ctx_layers = len(draft.target_layer_ids)
+    return draft, embed, lm_weight, n_ctx_layers
+
+
+def _make_inputs(device, n_ctx_layers, dtype=torch.float32, seed=1):
+    """Two packed samples with a prompt + response split."""
+    torch.manual_seed(seed)
+    # sample A: len 10 (response idx 4..9); sample B: len 8 (response idx 14..17)
+    cu_seqlens = torch.tensor([0, 10, 18], dtype=torch.long, device=device)
+    total_nnz = 18
+    input_ids = torch.randint(0, VOCAB_SIZE - 1, (total_nnz,), device=device)
+    loss_mask = torch.zeros(total_nnz, dtype=torch.float32, device=device)
+    loss_mask[4:10] = 1.0
+    loss_mask[14:18] = 1.0
+    target_hidden = torch.randn(total_nnz, n_ctx_layers * HIDDEN_SIZE, device=device, dtype=dtype)
+    return input_ids, loss_mask, cu_seqlens, target_hidden
+
+
+# --------------------------------------------------------------------------- #
+# 1. Mask structure (CPU)                                                     #
+# --------------------------------------------------------------------------- #
+
+
+def test_packed_mask_structure():
+    device = torch.device("cpu")
+    total_nnz = 18
+    # blocks: two in sample A (anchors 5, 7; start 0), one in sample B (anchor 14; start 10)
+    anchor_abs = torch.tensor([5, 7, 14], device=device)
+    sample_start = torch.tensor([0, 0, 10], device=device)
+    keep = torch.tensor([True, True, False], device=device)  # 3rd block invalid
+
+    mask = create_dflash_sdpa_mask_packed(anchor_abs, sample_start, keep, total_nnz, BLOCK_SIZE, device)
+    mask = mask[0, 0]  # (Q, KV)
+    q_len = anchor_abs.shape[0] * BLOCK_SIZE
+
+    # Block 0 (anchor 5, sample A): context visible exactly [0, 5).
+    q0 = 0  # block 0, position 0
+    assert mask[q0, :5].all(), "block 0 should see context [0, 5)"
+    assert not mask[q0, 5:total_nnz].any(), "block 0 must not see context >= anchor"
+
+    # Block 1 (anchor 7, sample A): context [0, 7), and never sample B (>=10 still < 7 anyway).
+    q1 = BLOCK_SIZE
+    assert mask[q1, :7].all()
+    assert not mask[q1, 7:total_nnz].any()
+
+    # No cross-sample leak: block 0's context never reaches sample B tokens (idx >= 10).
+    assert not mask[q0, 10:total_nnz].any()
+
+    # Intra-block: block 0 query positions attend within their own block region only.
+    blk0_kv = slice(total_nnz, total_nnz + BLOCK_SIZE)
+    blk1_kv = slice(total_nnz + BLOCK_SIZE, total_nnz + 2 * BLOCK_SIZE)
+    assert mask[q0, blk0_kv].all(), "block 0 must see its own draft tokens"
+    assert not mask[q0, blk1_kv].any(), "block 0 must not see block 1's draft tokens"
+
+    # Invalid block (keep=False) attends to nothing.
+    q2 = 2 * BLOCK_SIZE
+    assert not mask[q2].any(), "invalid block must attend to nothing"
+
+
+# --------------------------------------------------------------------------- #
+# 2. Block isolation forward equivalence (GPU)                                #
+# --------------------------------------------------------------------------- #
+
+
+def _draft_block_logits(draft, embed, lm_weight, input_ids, target_hidden, cu_seqlens, anchor_abs, sample_start, keep):
+    """Replicate the packed draft forward and return per-block logits (1, N*B, V)."""
+    device = input_ids.device
+    total_nnz = input_ids.shape[0]
+    n = anchor_abs.shape[0]
+
+    noise_ids = torch.full((n, BLOCK_SIZE), MASK_TOKEN_ID, dtype=torch.long, device=device)
+    anchor_tok = input_ids[anchor_abs]
+    noise_ids[:, 0] = torch.where(keep, anchor_tok, torch.full_like(anchor_tok, MASK_TOKEN_ID))
+    with torch.no_grad():
+        noise_embedding = embed(noise_ids.view(1, n * BLOCK_SIZE))
+
+    ctx_pos = _packed_position_ids(cu_seqlens, total_nnz, device)
+    rel_anchor = anchor_abs - sample_start
+    offsets = torch.arange(BLOCK_SIZE, device=device).view(1, -1)
+    draft_pos = (rel_anchor.view(-1, 1) + offsets).view(1, -1)
+    full_pos = torch.cat([ctx_pos, draft_pos], dim=1)
+
+    mask = create_dflash_sdpa_mask_packed(anchor_abs, sample_start, keep, total_nnz, BLOCK_SIZE, device)
+    last_hidden = draft(
+        position_ids=full_pos,
+        noise_embedding=noise_embedding,
+        target_hidden=target_hidden.unsqueeze(0),
+        attention_mask=mask,
+    )
+    return F.linear(last_hidden, lm_weight.detach())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DFlash forward equivalence test requires a GPU")
+def test_packed_block_isolation():
+    device = torch.device("cuda")
+    draft, embed, lm_weight, n_ctx = _build_modules(device)
+    draft.eval()
+    input_ids, _, cu_seqlens, target_hidden = _make_inputs(device, n_ctx)
+
+    anchor_abs = torch.tensor([5, 7, 14], device=device)
+    sample_start = torch.tensor([0, 0, 10], device=device)
+    keep = torch.tensor([True, True, True], device=device)
+
+    with torch.no_grad():
+        logits_full = _draft_block_logits(
+            draft, embed, lm_weight, input_ids, target_hidden, cu_seqlens, anchor_abs, sample_start, keep
+        )
+
+    for i in range(anchor_abs.shape[0]):
+        with torch.no_grad():
+            logits_i = _draft_block_logits(
+                draft,
+                embed,
+                lm_weight,
+                input_ids,
+                target_hidden,
+                cu_seqlens,
+                anchor_abs[i : i + 1],
+                sample_start[i : i + 1],
+                keep[i : i + 1],
+            )
+        sl = slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE)
+        torch.testing.assert_close(
+            logits_full[:, sl], logits_i, rtol=1e-4, atol=1e-4, msg=f"block {i} logits changed when batched with others"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 3. SP-partition gradient equivalence (multi-GPU)                            #
+# --------------------------------------------------------------------------- #
+
+
+def _embed_fn(embed):
+    def fn(ids):
+        with torch.no_grad():
+            return embed(ids)
+
+    return fn
+
+
+def _logits_fn(lm_weight):
+    def fn(hidden):
+        return F.linear(hidden, lm_weight.detach().to(hidden.dtype))
+
+    return fn
+
+
+def _collect_grads(draft):
+    return {name: p.grad.detach().clone() for name, p in draft.named_parameters() if p.grad is not None}
+
+
+def _sp_worker(rank, world_size, port):
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+
+    try:
+        # Identical (replicated) modules + inputs on every rank.
+        draft, embed, lm_weight, n_ctx = _build_modules(device, seed=0)
+        draft.eval()
+        input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs(device, n_ctx, seed=1)
+        embed_fn = _embed_fn(embed)
+        logits_fn = _logits_fn(lm_weight)
+        anchor_seed = 1234
+        num_anchors = 8
+
+        common = dict(
+            draft_transformer=draft,
+            input_ids=input_ids,
+            target_hidden=target_hidden,
+            loss_mask=loss_mask,
+            cu_seqlens=cu_seqlens,
+            embed_fn=embed_fn,
+            logits_fn=logits_fn,
+            mask_token_id=MASK_TOKEN_ID,
+            block_size=BLOCK_SIZE,
+            num_anchors=num_anchors,
+            loss_decay_gamma=7.0,
+            attention_backend="sdpa",
+            anchor_seed=anchor_seed,
+        )
+
+        # (a) Single-rank full-batch reference (identical on every rank).
+        draft.zero_grad(set_to_none=True)
+        loss_full, metrics_full = dflash_train_forward(sp_size=1, sp_rank=0, sp_group=None, **common)
+        assert loss_full is not None
+        loss_full.backward()
+        grads_full = _collect_grads(draft)
+
+        # (b) Anchor-partitioned SP run on this rank.
+        draft.zero_grad(set_to_none=True)
+        loss_p, metrics_p = dflash_train_forward(
+            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **common
+        )
+        assert loss_p is not None
+        loss_p.backward()
+        grads_p = _collect_grads(draft)
+
+        # Simulate FSDP mean-reduction over the SP dim: all-reduce(SUM)/world.
+        for name in grads_full:
+            g = grads_p.get(name, torch.zeros_like(grads_full[name]))
+            dist.all_reduce(g, op=dist.ReduceOp.SUM)
+            g = g / world_size
+            torch.testing.assert_close(
+                g, grads_full[name], rtol=2e-3, atol=2e-4, msg=f"rank {rank}: grad mismatch for {name}"
+            )
+
+        # SP-reduced metrics must match the full-batch metrics.
+        for key, val in metrics_full.items():
+            assert abs(metrics_p[key] - val) < 1e-3, f"rank {rank}: metric {key} mismatch {metrics_p[key]} vs {val}"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="SP gradient equivalence test requires >= 2 GPUs")
+def test_sp_partition_gradient_equivalence():
+    world_size = 2
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(_sp_worker, args=(world_size, port), nprocs=world_size, join=True)

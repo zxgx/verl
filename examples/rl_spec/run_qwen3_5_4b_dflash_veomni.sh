@@ -25,7 +25,7 @@ data_path=${data_path:-ray_data_home/data/geo3k}
 model_path=${model_path:-ray_data_home/models/Qwen3.5-4B}
 # DFlash draft model directory (config.json [+ optional SFT weights]).
 dflash_draft_path=${dflash_draft_path:-ray_data_home/models/Qwen3.5-4B-DFlash}
-usp_size=${usp_size:-1}  # Phase 1: DFlash requires sp=1
+usp_size=${usp_size:-4}  # Phase 1: DFlash requires sp=1
 nnodes=${nnodes:-1}
 
 backend=fsdp2
@@ -75,7 +75,7 @@ max_prompt_length=$((1024 * 1))
 max_response_length=$((1024 * 2))
 
 train_batch_size=8
-ppo_mini_batch_size=2
+ppo_mini_batch_size=4
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -84,7 +84,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 8))
-ppo_micro_batch_size_per_gpu=1
+ppo_micro_batch_size_per_gpu=2
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="

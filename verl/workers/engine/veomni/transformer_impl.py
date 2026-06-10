@@ -187,14 +187,13 @@ class VeOmniEngine(FSDPEngine):
         )
         self._dflash_num_micro_batches = 1
         if self._dflash_train_enabled:
-            if self.ulysses_sequence_parallel_size != 1:
-                raise NotImplementedError(
-                    "DFlash RL training currently requires ulysses_parallel_size=1 (Phase 1). "
-                    "Sequence-parallel DFlash is a planned Phase 2 extension."
-                )
             if not self.use_remove_padding:
                 raise RuntimeError("DFlash RL training requires model.use_remove_padding=True.")
-            logger.info("VeOmniEngine: DFlash draft training enabled (block_size=%d).", self.dflash_config.block_size)
+            logger.info(
+                "VeOmniEngine: DFlash draft training enabled (block_size=%d, ulysses_parallel_size=%d).",
+                self.dflash_config.block_size,
+                self.ulysses_sequence_parallel_size,
+            )
 
     def initialize(self):
         """
@@ -957,7 +956,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # so no output_hidden_states plumbing is required here. Only active inside
         # the training context (compute_log_prob runs with _dflash_active=False).
         if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):
-            self._set_dflash_inputs(micro_batch)
+            self._set_dflash_inputs(micro_batch, output_args)
 
         # Activate VeOmni's chunk_logprobs path: ForCausalLMLoss short-circuits
         # to per-token log_probs/entropy on return_log_probs=True. Pass the
@@ -1008,12 +1007,15 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
 
         return model_inputs, output_args
 
-    def _set_dflash_inputs(self, micro_batch: TensorDict) -> None:
+    def _set_dflash_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
         """Stash the packed per-sample inputs the patched forward's draft branch needs.
 
         The heavy DFlash logic (anchor sampling, masks, loss, metrics) lives in the
         model patch; here we only marshal the packed ``input_ids``, sample
-        boundaries and a packed response loss-mask off the micro-batch.
+        boundaries and a packed response loss-mask off the micro-batch, plus the
+        Ulysses SP context (group / size / rank and the base model's ``pad_size``)
+        so the patch can gather the sequence-sharded context hidden states and
+        partition the draft blocks across the SP group.
         """
         input_ids_nested = micro_batch["input_ids"]
         cu_seqlens = input_ids_nested.offsets()
@@ -1024,10 +1026,18 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             raise RuntimeError("DFlash requires 'response_mask' in the training micro-batch.")
         loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
 
+        sp_size = self.ulysses_sequence_parallel_size
+        sp_group = self.ulysses_parallel_group
+        sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
+
         self.module._dflash_inputs = {
             "input_ids": input_ids_flat,
             "cu_seqlens": cu_seqlens,
             "loss_mask": loss_mask_flat,
+            "pad_size": output_args.get("pad_size", 0),
+            "sp_group": sp_group,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
         }
 
     def _maybe_compute_dflash_loss(

@@ -52,7 +52,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 
 from .builder import build_draft_transformer, export_dflash_checkpoint
-from .online import compute_base_next1_metrics, dflash_train_forward
+from .online import dflash_train_forward
 
 logger = logging.getLogger(__file__)
 
@@ -125,26 +125,38 @@ def _make_capture_hook(model: nn.Module, layer_id: int):
     return hook
 
 
-def _unpack_to_padded(input_ids_flat, loss_mask_flat, hid_rmpad, cu_seqlens, block_size):
-    """Unpack packed (rmpad) tensors into a padded ``(B, S)`` batch for the draft."""
-    device = input_ids_flat.device
-    bsz = cu_seqlens.numel() - 1
-    lens = cu_seqlens.diff().tolist()
-    max_len = int(max(lens)) if lens else 0
-    if max_len < block_size + 1:
-        return None
-    hdim = hid_rmpad.size(-1)
-    ids_pad = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
-    mask_pad = torch.zeros((bsz, max_len), dtype=torch.float32, device=device)
-    hid_pad = torch.zeros((bsz, max_len, hdim), dtype=hid_rmpad.dtype, device=device)
-    for i in range(bsz):
-        s = int(cu_seqlens[i].item())
-        e = int(cu_seqlens[i + 1].item())
-        ln = e - s
-        ids_pad[i, :ln] = input_ids_flat[s:e]
-        mask_pad[i, :ln] = loss_mask_flat[s:e]
-        hid_pad[i, :ln] = hid_rmpad[s:e]
-    return ids_pad, mask_pad, hid_pad
+def _gather_context_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
+    """Assemble the full packed ``(total_nnz, L*H)`` context from captured hidden states.
+
+    The forward hooks capture each selected base layer's (detached) output. Under
+    Ulysses SP these are sequence-sharded ``(local_nnz, H)``; we all-gather + unpad
+    them across the SP group (using the base model's ``pad_size``) to reconstruct
+    the full sequence before concatenating across layers. With ``sp_size == 1`` the
+    captured tensors are already full and used as-is.
+    """
+    captured = model._dflash_captured
+    missing = [lid for lid in model._dflash_target_layer_ids if lid not in captured]
+    if missing:
+        raise RuntimeError(
+            f"DFlash: missing captured hidden states for base layers {missing}. "
+            "Check that target_layer_ids are within the base model depth."
+        )
+
+    sp_size = inputs.get("sp_size", 1)
+    sp_group = inputs.get("sp_group", None)
+    pad_size = inputs.get("pad_size", 0)
+
+    layer_hiddens = []
+    for lid in model._dflash_target_layer_ids:
+        hidden = captured[lid]
+        if sp_size > 1 and sp_group is not None:
+            from verl.utils.ulysses import gather_outputs_and_unpad
+
+            hidden = gather_outputs_and_unpad(
+                hidden, gather_dim=0, unpad_dim=0, padding_size=pad_size, group=sp_group
+            )
+        layer_hiddens.append(hidden)
+    return torch.cat(layer_hiddens, dim=-1)
 
 
 def _run_dflash_branch(model: nn.Module, output):
@@ -154,19 +166,7 @@ def _run_dflash_branch(model: nn.Module, output):
     cu_seqlens = inputs["cu_seqlens"]
     loss_mask_flat = inputs["loss_mask"]
 
-    captured = model._dflash_captured
-    missing = [lid for lid in model._dflash_target_layer_ids if lid not in captured]
-    if missing:
-        raise RuntimeError(
-            f"DFlash: missing captured hidden states for base layers {missing}. "
-            "Check that target_layer_ids are within the base model depth."
-        )
-    target_hidden_rmpad = torch.cat([captured[lid] for lid in model._dflash_target_layer_ids], dim=-1)
-
-    unpacked = _unpack_to_padded(input_ids_flat, loss_mask_flat, target_hidden_rmpad, cu_seqlens, cfg.block_size)
-    if unpacked is None:
-        return None, {}
-    ids_pad, mask_pad, hid_pad = unpacked
+    target_hidden_rmpad = _gather_context_hidden(model, inputs)
 
     embed_module = model.get_input_embeddings()
     out_embed = model.get_output_embeddings()
@@ -186,9 +186,10 @@ def _run_dflash_branch(model: nn.Module, output):
 
     loss, metrics = dflash_train_forward(
         draft_transformer=model.dflash_draft,
-        input_ids=ids_pad,
-        target_hidden=hid_pad,
-        loss_mask=mask_pad,
+        input_ids=input_ids_flat,
+        target_hidden=target_hidden_rmpad,
+        loss_mask=loss_mask_flat,
+        cu_seqlens=cu_seqlens,
         embed_fn=embed_fn,
         logits_fn=logits_fn,
         mask_token_id=model._dflash_mask_token_id,
@@ -196,16 +197,12 @@ def _run_dflash_branch(model: nn.Module, output):
         num_anchors=cfg.num_anchors,
         loss_decay_gamma=cfg.loss_decay_gamma,
         attention_backend=model._dflash_attn_backend,
+        sp_group=inputs.get("sp_group", None),
+        sp_size=inputs.get("sp_size", 1),
+        sp_rank=inputs.get("sp_rank", 0),
     )
     if loss is None:
         return None, {}
-
-    base_logits = getattr(output, "logits", None)
-    if base_logits is not None:
-        logits_flat = base_logits.squeeze(0) if base_logits.dim() == 3 else base_logits
-        metrics.update(
-            compute_base_next1_metrics(logits_flat, input_ids_flat, loss_mask_flat, cu_seqlens, cfg.block_size)
-        )
 
     return cfg.loss_coef * loss, metrics
 

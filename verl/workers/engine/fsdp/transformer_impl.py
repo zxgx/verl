@@ -1296,6 +1296,19 @@ class FSDPEngineWithLMHead(FSDPEngine):
             )
             if dflash_out is not None:
                 dflash_loss, dflash_metrics = dflash_out
+                # Report the decomposed RL vs DFlash losses (the summed total is
+                # still backprop'd below and surfaced via output["loss"]).
+                # SUM matches the base loss metrics (e.g. actor/pg_loss): the
+                # per-micro-batch value is a gradient-accumulation partial (the
+                # DFlash loss is pre-divided by num_micro_batches), so summing over
+                # micro-batches reconstructs the per-step loss. aggregate_dp always
+                # means over DP ranks, matching the FSDP mean-over-DP gradient.
+                from verl.utils.metric import AggregationType, Metric
+
+                metrics["actor/rl_loss"] = Metric(value=loss.detach().item(), aggregation=AggregationType.SUM)
+                metrics["actor/dflash_loss"] = Metric(
+                    value=dflash_loss.detach().item(), aggregation=AggregationType.SUM
+                )
                 loss = loss + dflash_loss
                 metrics.update(dflash_metrics)
 

@@ -22,7 +22,7 @@ from .builder import (
 )
 from .dflash_model import DFlashDraftModel, DFlashDraftTransformer
 from .monkey_patch import apply_dflash_monkey_patch
-from .online import build_rmpad_loss_mask, compute_base_next1_metrics, dflash_train_forward
+from .online import build_rmpad_loss_mask, dflash_train_forward
 
 __all__ = [
     "DFlashDraftModel",
@@ -33,6 +33,5 @@ __all__ = [
     "export_dflash_checkpoint",
     "get_num_speculative_tokens",
     "build_rmpad_loss_mask",
-    "compute_base_next1_metrics",
     "dflash_train_forward",
 ]
