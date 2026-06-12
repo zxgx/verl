@@ -200,6 +200,7 @@ def _run_dflash_branch(model: nn.Module, output):
         sp_group=inputs.get("sp_group", None),
         sp_size=inputs.get("sp_size", 1),
         sp_rank=inputs.get("sp_rank", 0),
+        position_ids=inputs.get("position_ids", None),
     )
     if loss is None:
         return None, {}

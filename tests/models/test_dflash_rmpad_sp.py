@@ -295,6 +295,63 @@ def _sp_worker(rank, world_size, port):
         dist.destroy_process_group()
 
 
+# --------------------------------------------------------------------------- #
+# 4. position_ids passthrough + gathered-loss path (CPU)                      #
+# --------------------------------------------------------------------------- #
+
+
+def _common_forward_kwargs(device, draft, embed, lm_weight):
+    input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs(device, len(draft.target_layer_ids), seed=1)
+    return dict(
+        draft_transformer=draft,
+        input_ids=input_ids,
+        target_hidden=target_hidden,
+        loss_mask=loss_mask,
+        cu_seqlens=cu_seqlens,
+        embed_fn=_embed_fn(embed),
+        logits_fn=_logits_fn(lm_weight),
+        mask_token_id=MASK_TOKEN_ID,
+        block_size=BLOCK_SIZE,
+        num_anchors=8,
+        loss_decay_gamma=7.0,
+        attention_backend="sdpa",
+        anchor_seed=2024,
+    )
+
+
+def test_dflash_forward_loss_and_metrics_cpu():
+    """Single-rank packed forward produces a finite loss + the expected metric keys."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.eval()
+    loss, metrics = dflash_train_forward(**_common_forward_kwargs(device, draft, embed, lm_weight))
+
+    assert loss is not None and torch.isfinite(loss)
+    for key in ("dflash/accuracy", "dflash/loss", "dflash/acceptance_length"):
+        assert key in metrics
+    for k in range(2, BLOCK_SIZE + 1):
+        assert f"dflash/acc_next_{k}" in metrics and f"dflash/loss_next_{k}" in metrics
+    # Acceptance length lies in [1, block_size] (1 base token + up to block_size-1 drafts).
+    assert 1.0 <= metrics["dflash/acceptance_length"] <= BLOCK_SIZE
+
+
+def test_position_ids_matches_recomputed_cpu():
+    """Passing the real per-sample-relative position_ids equals the recomputed fallback."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.eval()
+    kwargs = _common_forward_kwargs(device, draft, embed, lm_weight)
+
+    loss_default, metrics_default = dflash_train_forward(**kwargs)
+    explicit_pos = _packed_position_ids(kwargs["cu_seqlens"], kwargs["input_ids"].shape[0], device).squeeze(0)
+    loss_pos, metrics_pos = dflash_train_forward(position_ids=explicit_pos, **kwargs)
+
+    assert loss_default is not None and loss_pos is not None
+    torch.testing.assert_close(loss_default, loss_pos)
+    for key, val in metrics_default.items():
+        assert abs(metrics_pos[key] - val) < 1e-6, f"metric {key} differs with explicit position_ids"
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="SP gradient equivalence test requires >= 2 GPUs")
 def test_sp_partition_gradient_equivalence():
     world_size = 2

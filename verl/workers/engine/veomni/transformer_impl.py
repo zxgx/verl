@@ -1026,6 +1026,17 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             raise RuntimeError("DFlash requires 'response_mask' in the training micro-batch.")
         loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
 
+        # Full (pre-SP-slice) packed RoPE positions from the base input. mRoPE packs
+        # them as (rope_dim, total_nnz); the draft uses standard 1D RoPE, so take the
+        # first (temporal) component, mirroring _prepare_veomni_flash_attention_kwargs.
+        position_ids_nested = micro_batch.get("position_ids", None)
+        position_ids_flat = None
+        if position_ids_nested is not None:
+            pos_vals = position_ids_nested.values() if hasattr(position_ids_nested, "values") else position_ids_nested
+            if pos_vals.dim() > 1:
+                pos_vals = pos_vals[0]
+            position_ids_flat = pos_vals.reshape(-1)
+
         sp_size = self.ulysses_sequence_parallel_size
         sp_group = self.ulysses_parallel_group
         sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
@@ -1034,6 +1045,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             "input_ids": input_ids_flat,
             "cu_seqlens": cu_seqlens,
             "loss_mask": loss_mask_flat,
+            "position_ids": position_ids_flat,
             "pad_size": output_args.get("pad_size", 0),
             "sp_group": sp_group,
             "sp_size": sp_size,

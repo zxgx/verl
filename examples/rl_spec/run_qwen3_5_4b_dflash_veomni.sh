@@ -19,12 +19,12 @@
 #     when absent the draft is randomly initialized and trained from scratch.
 
 set -xeuo pipefail
-
+export PYDEVD_WARN_SLOW_RESOLVE_TIMEOUT=100000000000000
 # ---- user-adjustable ----
-data_path=${data_path:-ray_data_home/data/geo3k}
-model_path=${model_path:-ray_data_home/models/Qwen3.5-4B}
+data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
+model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
 # DFlash draft model directory (config.json [+ optional SFT weights]).
-dflash_draft_path=${dflash_draft_path:-ray_data_home/models/Qwen3.5-4B-DFlash}
+dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B-DFlash}
 usp_size=${usp_size:-4}  # Phase 1: DFlash requires sp=1
 nnodes=${nnodes:-1}
 
@@ -130,10 +130,10 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG $DFLASH_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=4
+infer_tp=1
 infer_dp=1
 infer_ep=1
-gpu_memory_utilization=0.6
+gpu_memory_utilization=0.8
 
 ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.name=$rollout_name \
@@ -148,6 +148,10 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
 
+    #  \
+    # actor_rollout_ref.rollout.disable_log_stats=False \
+    # actor_rollout_ref.rollout.prometheus.enable=True \
+    # actor_rollout_ref.rollout.prometheus.port=9090
 # DFlash rollout add-on: speculative decoding needs a larger token budget for the
 # extra draft slots (otherwise vLLM rejects the config with a negative
 # max_num_scheduled_tokens), and the recommended attention backend is flash_attn.
@@ -193,7 +197,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=500
+    trainer.total_training_steps=20
 )
 
 EXTRA=(

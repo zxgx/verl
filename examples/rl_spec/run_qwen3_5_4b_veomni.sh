@@ -13,15 +13,15 @@
 set -xeuo pipefail
 
 # ---- user-adjustable ----
-data_path=${data_path:-ray_data_home/data/geo3k}
-model_path=${model_path:-ray_data_home/models/Qwen3.5-4B}
-usp_size=${usp_size:-2}
+data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
+model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
+usp_size=${usp_size:-4}
 nnodes=${nnodes:-1}
 
 backend=fsdp2
 model_engine=veomni
 project_name=rl_spec
-exp_name=qwen3_5_4b_dflash_debug
+exp_name=qwen3_5_4b_reference
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -53,7 +53,7 @@ max_prompt_length=$((1024 * 1))
 max_response_length=$((1024 * 2))
 
 train_batch_size=8
-ppo_mini_batch_size=2
+ppo_mini_batch_size=4
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -62,7 +62,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 8))
-ppo_micro_batch_size_per_gpu=1
+ppo_micro_batch_size_per_gpu=2
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="
@@ -96,10 +96,10 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=4
+infer_tp=1
 infer_dp=1
 infer_ep=1
-gpu_memory_utilization=0.6
+gpu_memory_utilization=0.8
 
 ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.name=$rollout_name \
@@ -151,7 +151,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=500
+    trainer.total_training_steps=20
 )
 
 EXTRA=(

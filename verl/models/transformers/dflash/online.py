@@ -112,36 +112,57 @@ def _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device
     Returns ``(anchor_abs, sample_start, sample_end, keep)`` each of shape
     ``(N_total,)`` where ``N_total = bsz * max_n``, or ``None`` if no sample has a
     valid anchor. ``anchor_abs`` are absolute indices into the packed buffer.
+
+    Fully vectorized (no per-sample Python loop / host syncs). Sampling without
+    replacement is realized as a per-sample random-key top-k: every valid
+    candidate gets a uniform random key and the highest ``max_n`` keys per sample
+    are kept. This consumes the passed ``generator`` so that, under SP, every rank
+    sharing a seed selects an identical anchor set.
     """
     bsz = cu_seqlens.numel() - 1
-    valid_lists = []
-    counts = []
-    for i in range(bsz):
-        s = int(cu_seqlens[i].item())
-        e = int(cu_seqlens[i + 1].item())
-        lm = loss_mask[s:e] > 0.5
-        cand = torch.nonzero(lm, as_tuple=False).squeeze(-1) + s  # absolute indices
-        # Need at least one in-sample future token to predict (a + 1 < e).
-        cand = cand[cand < e - 1]
-        valid_lists.append(cand)
-        counts.append(cand.numel())
+    total_nnz = loss_mask.shape[0]
 
-    max_count = max(counts) if counts else 0
+    lens = cu_seqlens.diff()  # (bsz,)
+    sample_id = torch.repeat_interleave(torch.arange(bsz, device=device), lens)  # (total_nnz,)
+    seg_start = torch.repeat_interleave(cu_seqlens[:-1], lens)
+    rel_pos = torch.arange(total_nnz, device=device) - seg_start
+    seg_len = torch.repeat_interleave(lens, lens)
+
+    # Valid anchor: response token with at least one in-sample future token (a + 1 < e).
+    valid = (loss_mask > 0.5) & (rel_pos < seg_len - 1)  # (total_nnz,)
+
+    counts = torch.bincount(sample_id[valid], minlength=bsz)  # (bsz,)
+    max_count = int(counts.max().item()) if counts.numel() else 0
     max_n = min(num_anchors, max_count)
     if max_n <= 0:
         return None
 
+    # Random key per candidate; invalid tokens get -1 so they sort last per sample.
+    rand = torch.rand(total_nnz, device=device, generator=generator)
+    score = torch.where(valid, rand, -1.0)
+
+    # Group by sample (ascending) then by score (descending) in one sort. The
+    # +4 spacing per sample id keeps groups disjoint since score in [-1, 1).
+    composite = sample_id * 4.0 - score
+    order = torch.argsort(composite)  # (total_nnz,)
+
+    # Within-sample rank in sorted order: all tokens of a sample are contiguous,
+    # so the sample's first slot is at cu_seqlens[sample].
+    pos_in_sorted = torch.arange(total_nnz, device=device)
+    rank = pos_in_sorted - cu_seqlens[sample_id[order]]
+    chosen = (rank < max_n) & valid[order]  # top-max_n valid candidates per sample
+
     anchor_abs = torch.zeros((bsz, max_n), dtype=torch.long, device=device)
     keep = torch.zeros((bsz, max_n), dtype=torch.bool, device=device)
-    for i, cand in enumerate(valid_lists):
-        c = counts[i]
-        if c == 0:
-            continue
-        k = min(c, max_n)
-        perm = torch.randperm(c, generator=generator, device=device)[:k]
-        sel = cand[perm].sort().values
-        anchor_abs[i, :k] = sel
-        keep[i, :k] = True
+    sel_sample = sample_id[order][chosen]
+    sel_rank = rank[chosen]
+    anchor_abs[sel_sample, sel_rank] = order[chosen]
+    keep[sel_sample, sel_rank] = True
+
+    # Match the legacy ordering: anchors sorted ascending within each sample.
+    # keep=False slots hold 0 and are irrelevant downstream (masked everywhere).
+    anchor_abs, perm = anchor_abs.sort(dim=1)
+    keep = torch.gather(keep, 1, perm)
 
     sample_start = cu_seqlens[:-1].view(bsz, 1).expand(bsz, max_n).contiguous()
     sample_end = cu_seqlens[1:].view(bsz, 1).expand(bsz, max_n).contiguous()
@@ -244,21 +265,8 @@ def _create_noise_embed(embed_fn, mask_token_id, input_ids, anchor_abs, keep, bl
     device = input_ids.device
     noise_ids = torch.full((n, block_size), mask_token_id, dtype=torch.long, device=device)
     anchor_tok = input_ids[anchor_abs]
-    noise_ids[:, 0] = torch.where(keep, anchor_tok, torch.full_like(anchor_tok, mask_token_id))
+    noise_ids[:, 0] = torch.where(keep, anchor_tok, mask_token_id)
     return embed_fn(noise_ids.view(1, n * block_size))
-
-
-def _reduce_pair(num: torch.Tensor, den: torch.Tensor, sp_group, partition_mode: bool):
-    """Sum-reduce a (numerator, denominator) metric pair across the SP group.
-
-    Only reduces in partition mode (blocks are disjoint across SP ranks). In
-    replicate / non-SP mode the local values already cover the full anchor set.
-    """
-    if partition_mode and sp_group is not None:
-        stacked = torch.stack([num, den])
-        dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=sp_group)
-        num, den = stacked[0], stacked[1]
-    return num, den
 
 
 def dflash_train_forward(
@@ -278,6 +286,7 @@ def dflash_train_forward(
     sp_size: int = 1,
     sp_rank: int = 0,
     anchor_seed: Optional[int] = None,
+    position_ids: Optional[torch.Tensor] = None,
 ):
     """Run one parallel-block DFlash training forward on packed (rmpad) inputs.
 
@@ -305,6 +314,12 @@ def dflash_train_forward(
             every rank must pass the same value and the SP seed broadcast is
             skipped (used for reproducibility / tests). When ``None`` under SP, a
             seed is broadcast from the SP group's rank 0 so anchors stay synced.
+        position_ids: optional ``(total_nnz,)`` / ``(1, total_nnz)`` packed RoPE
+            positions from the base model's input (the full, pre-SP-slice
+            sequence). When ``None`` we recompute per-sample-relative positions
+            from ``cu_seqlens`` (identical for the standard rmpad layout). Draft
+            block positions are derived as ``pos[anchor] + [0..block_size)`` so a
+            block stays RoPE-contiguous even when it runs past the sample end.
 
     Returns:
         ``(loss, metrics)``. ``loss`` is a scalar tensor; ``metrics`` is a dict of
@@ -347,15 +362,19 @@ def dflash_train_forward(
     sample_start = sample_start_all[own_idx]
     sample_end = sample_end_all[own_idx]
     keep = keep_all[own_idx]
-    n_own = anchor_abs.shape[0]
 
     # --- draft inputs (packed) ---
     noise_embedding = _create_noise_embed(embed_fn, mask_token_id, input_ids, anchor_abs, keep, block_size)
 
-    context_position_ids = _packed_position_ids(cu_seqlens, total_nnz, device)
-    rel_anchor = anchor_abs - sample_start
+    # Context RoPE positions: real ones from the base input when provided, else
+    # per-sample-relative arange. Draft block k is anchored at pos[anchor]+k so it
+    # stays RoPE-contiguous even past the sample end (out-of-bounds labels masked).
+    if position_ids is None:
+        context_position_ids = _packed_position_ids(cu_seqlens, total_nnz, device)
+    else:
+        context_position_ids = position_ids.reshape(1, total_nnz).to(device)
     offsets = torch.arange(block_size, device=device).view(1, -1)
-    draft_position_ids = (rel_anchor.view(-1, 1) + offsets).view(1, -1)
+    draft_position_ids = (context_position_ids[0, anchor_abs].view(-1, 1) + offsets).view(1, -1)
     full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
 
     if attention_backend == "flex_attention" and _FLEX_AVAILABLE:
@@ -369,7 +388,7 @@ def dflash_train_forward(
         target_hidden=target_hidden.unsqueeze(0),
         attention_mask=attn_mask,
     )
-    logits = logits_fn(last_hidden)  # (1, N_own*block_size, V)
+    flat_hidden = last_hidden.reshape(-1, last_hidden.size(-1))  # (N_own*block_size, H)
 
     # --- labels: block position k predicts input_ids[anchor + k] ---
     label_offsets = torch.arange(block_size, device=device).view(1, -1)
@@ -378,26 +397,32 @@ def dflash_train_forward(
     safe_label_indices = label_indices.clamp(max=total_nnz - 1)
     target_ids = input_ids[safe_label_indices]  # (N_own, block_size)
 
-    # --- eval mask (binary): valid block * in-bounds * exclude anchor (k=0) * response token ---
+    # Supervised rows: valid block * in-bounds * exclude anchor (k=0) * response token.
     pos_in_block = torch.arange(block_size, device=device).view(1, -1)
-    eval_mask = keep.view(-1, 1).float()
-    eval_mask = eval_mask * valid_label.float()
-    eval_mask = eval_mask * (pos_in_block > 0).float()
-    eval_mask = eval_mask * loss_mask[safe_label_indices]  # (N_own, block_size)
-
-    weight_mask = eval_mask.clone()
+    eval_mask = keep.view(-1, 1) & valid_label & (pos_in_block > 0) & (loss_mask[safe_label_indices] > 0.5)
+    weight = eval_mask.float()
     if loss_decay_gamma is not None and loss_decay_gamma > 0:
-        k = torch.arange(block_size, device=device).view(1, -1)
-        decay = torch.exp(-(k - 1).clamp(min=0).float() / loss_decay_gamma)
-        weight_mask = weight_mask * decay
+        weight = weight * torch.exp(-(pos_in_block - 1).clamp(min=0).float() / loss_decay_gamma)
 
-    flat_logits = logits.reshape(-1, logits.size(-1))
+    # Project + run CE only on supervised rows: at large vocab the anchor row, padded
+    # blocks and non-response tokens are a large fraction we should never matmul.
+    keep_idx = torch.nonzero(eval_mask.reshape(-1), as_tuple=False).flatten()
     flat_targets = target_ids.reshape(-1)
-    flat_weights = weight_mask.reshape(-1)
-
-    loss_per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
-    numerator = (loss_per_token * flat_weights).sum()
-    weight_sum = flat_weights.sum()
+    flat_weight = weight.reshape(-1)
+    if keep_idx.numel() > 0:
+        kept_logits = logits_fn(flat_hidden.index_select(0, keep_idx))  # (M, V)
+        kept_targets = flat_targets.index_select(0, keep_idx)
+        kept_weight = flat_weight.index_select(0, keep_idx)
+        loss_per_token = F.cross_entropy(kept_logits, kept_targets, reduction="none")
+        numerator = (loss_per_token * kept_weight).sum()
+        weight_sum = kept_weight.sum()
+        pred_correct = kept_logits.argmax(dim=-1) == kept_targets
+    else:
+        # Degenerate micro-batch (every block padded out): zero loss kept on-graph.
+        numerator = flat_hidden.sum() * 0.0
+        weight_sum = flat_hidden.new_zeros(())
+        loss_per_token = flat_hidden.new_zeros(0)
+        pred_correct = torch.zeros(0, dtype=torch.bool, device=device)
 
     # Global denominator (sum of weights over ALL blocks) for SP correctness.
     if partition_mode and sp_group is not None:
@@ -410,12 +435,11 @@ def dflash_train_forward(
     loss = scale * numerator / (global_weight_sum + 1e-6)
 
     metrics = _compute_metrics(
-        flat_logits=flat_logits,
-        target_ids=target_ids,
-        eval_mask=eval_mask,
-        valid_label=valid_label,
-        keep=keep,
+        keep_idx=keep_idx,
+        pred_correct=pred_correct,
         loss_per_token=loss_per_token,
+        n_own=anchor_abs.shape[0],
+        keep=keep,
         block_size=block_size,
         sp_group=sp_group,
         partition_mode=partition_mode,
@@ -425,58 +449,53 @@ def dflash_train_forward(
 
 def _compute_metrics(
     *,
-    flat_logits,
-    target_ids,
-    eval_mask,
-    valid_label,
-    keep,
+    keep_idx,
+    pred_correct,
     loss_per_token,
+    n_own,
+    keep,
     block_size,
     sp_group,
     partition_mode,
 ):
-    """Compute decay-free prediction metrics, SP-reduced to global values.
+    """Prediction metrics over the supervised (kept) rows, SP-reduced once.
 
-    All metrics are formed from (numerator, denominator) pairs that are sum-reduced
-    across the SP group in partition mode, so the reported value reflects the full
-    anchor set and is identical on every SP rank.
+    ``keep_idx`` indexes the flattened ``(n_own, block_size)`` grid; per-block
+    position is ``keep_idx % block_size``. We scatter the kept correctness / CE into
+    per-position vectors and rebuild a dense correctness grid for the acceptance
+    length, then sum-reduce everything in a single all-reduce + host transfer.
     """
-    n_own = target_ids.shape[0]
-    metrics: dict[str, float] = {}
+    device = keep.device
     with torch.no_grad():
-        pred_ids = torch.argmax(flat_logits, dim=-1).view(n_own, block_size)
-        loss_per_token_2d = loss_per_token.view(n_own, block_size)
-        correct = (pred_ids == target_ids) & (eval_mask > 0.5)
+        pos = keep_idx % block_size
+        correct_f = pred_correct.float()
+        pos_correct = torch.zeros(block_size, device=device).scatter_add_(0, pos, correct_f)
+        pos_loss = torch.zeros(block_size, device=device).scatter_add_(0, pos, loss_per_token.float())
+        pos_eval = torch.zeros(block_size, device=device).scatter_add_(0, pos, torch.ones_like(correct_f))
 
-        overall = torch.stack(
-            [correct.sum().float(), (loss_per_token_2d * eval_mask).sum(), eval_mask.sum()]
-        )
-        if partition_mode and sp_group is not None:
-            dist.all_reduce(overall, op=dist.ReduceOp.SUM, group=sp_group)
-        denom = overall[2].clamp(min=1.0)
-        metrics["dflash/accuracy"] = (overall[0] / denom).item()
-        metrics["dflash/loss"] = (overall[1] / denom).item()
-
-        # Per next_N metrics. Draft position k (1..block_size-1) -> next_{k+1}.
-        for k in range(1, block_size):
-            mk = eval_mask[:, k]
-            num_k = ((pred_ids[:, k] == target_ids[:, k]) & (mk > 0.5)).sum().float()
-            den_k = mk.sum()
-            loss_num_k = (loss_per_token_2d[:, k] * mk).sum()
-            stacked = torch.stack([num_k, loss_num_k, den_k])
-            if partition_mode and sp_group is not None:
-                dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=sp_group)
-            dk = stacked[2].clamp(min=1.0)
-            metrics[f"dflash/acc_next_{k + 1}"] = (stacked[0] / dk).item()
-            metrics[f"dflash/loss_next_{k + 1}"] = (stacked[1] / dk).item()
-
-        # Acceptance length: 1 (base token) + consecutive matched draft tokens.
-        match = ((pred_ids == target_ids) & valid_label)[:, 1:].float()  # (N_own, block_size-1)
-        accepted = match.cumprod(dim=-1).sum(dim=-1)  # (N_own,)
+        # Acceptance length: 1 (base token) + leading run of correct draft tokens.
+        dense_correct = torch.zeros(n_own * block_size, device=device).index_copy_(0, keep_idx, correct_f)
+        dense_correct = dense_correct.view(n_own, block_size)
+        accepted = torch.cumprod(dense_correct[:, 1:], dim=-1).sum(dim=-1)
         block_valid = keep.float()
-        acc_num = ((1.0 + accepted) * block_valid).sum()
-        acc_den = block_valid.sum()
-        acc_num, acc_den = _reduce_pair(acc_num, acc_den, sp_group, partition_mode)
-        metrics["dflash/acceptance_length"] = (acc_num / acc_den.clamp(min=1.0)).item()
+        acc = torch.stack([((1.0 + accepted) * block_valid).sum(), block_valid.sum()])
 
+        stats = torch.cat([pos_correct, pos_loss, pos_eval, acc])
+        if partition_mode and sp_group is not None:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=sp_group)
+        stats = stats.tolist()
+
+    pc, pl, pe = stats[:block_size], stats[block_size : 2 * block_size], stats[2 * block_size : 3 * block_size]
+    acc_num, acc_den = stats[-2], stats[-1]
+    total_eval = sum(pe) or 1.0
+    metrics = {
+        "dflash/accuracy": sum(pc) / total_eval,
+        "dflash/loss": sum(pl) / total_eval,
+        "dflash/acceptance_length": acc_num / (acc_den or 1.0),
+    }
+    # Draft position k (1..block_size-1) predicts next_{k+1}.
+    for k in range(1, block_size):
+        dk = pe[k] or 1.0
+        metrics[f"dflash/acc_next_{k + 1}"] = pc[k] / dk
+        metrics[f"dflash/loss_next_{k + 1}"] = pl[k] / dk
     return metrics
