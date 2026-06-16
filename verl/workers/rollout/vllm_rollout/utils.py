@@ -179,6 +179,38 @@ class vLLMColocateWorkerExtension:
         spec = self.model_runner.vllm_config.speculative_config
         return spec is not None and spec.method == "dflash" and self._get_drafter_model() is not None
 
+    def _fix_dflash_drafter_rope(self):
+        """Recompute the DFlash drafter's RoPE cos/sin cache after weight load.
+
+        The drafter's rotary embedding ``cos_sin_cache`` is a non-persistent
+        buffer, so it is not part of the synced weight stream. Under the
+        rollout's dummy-load init path it can be left as all-zeros. A zero
+        cos/sin cache makes RoPE multiply every key by zero
+        (``K = RoPE(k_norm(...))``), so the drafter's attention sees zeroed
+        keys, collapses all parallel-draft positions to an identical output,
+        and emits the same token for every speculative slot -- crippling the
+        acceptance length (~1.0 instead of ~5). Recompute the cache here so the
+        rollout drafter matches a standalone vLLM server.
+        """
+        drafter = self._get_drafter_model()
+        inner = getattr(drafter, "model", None)
+        layers = getattr(inner, "layers", None)
+        if layers is None:
+            return
+        with torch.no_grad():
+            for layer in layers:
+                attn = getattr(layer, "self_attn", None)
+                rotary_emb = getattr(attn, "rotary_emb", None) if attn is not None else None
+                cache = getattr(rotary_emb, "cos_sin_cache", None)
+                if rotary_emb is None or cache is None or not hasattr(rotary_emb, "_compute_cos_sin_cache"):
+                    continue
+                new_cache = rotary_emb._compute_cos_sin_cache().to(dtype=cache.dtype, device=cache.device)
+                cache.copy_(new_cache)
+        # Refresh the cached buffers (incl. _rope_cos_sin_cache reference) used by
+        # precompute_and_store_context_kv so it picks up the corrected cache.
+        if hasattr(inner, "_build_fused_kv_buffers"):
+            inner._build_fused_kv_buffers()
+
     def _iter_all_models(self):
         """Yield models that need weight updates.
 
@@ -269,6 +301,12 @@ class vLLMColocateWorkerExtension:
 
             for model, model_config in self._iter_all_models_with_config():
                 process_weights_after_loading(model, model_config, self.device)
+
+        # The DFlash drafter's RoPE cos/sin cache is a non-persistent buffer that
+        # is not part of the synced weight stream and can be left zeroed by the
+        # dummy-load init path; recompute it so speculative decoding works.
+        if self._use_dflash_drafter_weight_sync():
+            self._fix_dflash_drafter_rope()
 
     def _update_weights(self, weights: list[tuple[str, torch.Tensor]], peft_config: dict, base_sync_done: bool):
         if peft_config and base_sync_done:
