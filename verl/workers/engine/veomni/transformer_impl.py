@@ -185,12 +185,26 @@ class VeOmniEngine(FSDPEngine):
             and self.dflash_config.enable_train
             and not self.engine_config.forward_only
         )
+        # The draft is "present" on this engine (built + streamed to the rollout
+        # drafter) whenever it is trained OR used by the rollout. Frozen mode
+        # (enable_rollout=True, enable_train=False) builds + syncs the warm-started
+        # draft without computing any draft loss, so the colocate rollout drafter
+        # (which loads with load_format="dummy") receives real weights.
+        self._dflash_present = (
+            self.dflash_config is not None
+            and self.dflash_config.enable
+            and (self.dflash_config.enable_train or self.dflash_config.enable_rollout)
+            and not self.engine_config.forward_only
+        )
         self._dflash_num_micro_batches = 1
-        if self._dflash_train_enabled:
-            if not self.use_remove_padding:
-                raise RuntimeError("DFlash RL training requires model.use_remove_padding=True.")
+        if self._dflash_train_enabled and not self.use_remove_padding:
+            # The frozen path never runs the draft forward, so the rmpad loss-mask
+            # requirement only applies when actually training the draft.
+            raise RuntimeError("DFlash RL training requires model.use_remove_padding=True.")
+        if self._dflash_present:
             logger.info(
-                "VeOmniEngine: DFlash draft training enabled (block_size=%d, ulysses_parallel_size=%d).",
+                "VeOmniEngine: DFlash draft %s (block_size=%d, ulysses_parallel_size=%d).",
+                "training enabled" if self._dflash_train_enabled else "frozen (rollout-only, not trained)",
                 self.dflash_config.block_size,
                 self.ulysses_sequence_parallel_size,
             )
@@ -307,13 +321,18 @@ class VeOmniEngine(FSDPEngine):
         fully_shard(transformer, **fsdp_kwargs)
         return transformer
 
-    def _build_dflash(self, module, optimizer):
-        """Apply the DFlash model patch and register its dedicated optimizer group.
+    def _build_dflash(self, module, optimizer, train: bool = True):
+        """Apply the DFlash model patch and (when training) register its optimizer group.
 
         The patch attaches an FSDP-sharded ``dflash_draft`` submodule + a wrapped
-        forward that computes the gradient-isolated draft loss. We then add the
-        draft params as a dedicated optimizer group (own lr / weight decay) so the
-        base policy's optimization is untouched.
+        forward that computes the gradient-isolated draft loss.
+
+        When ``train`` is True we add the draft params as a dedicated optimizer
+        group (own lr / weight decay) so the base policy's optimization is
+        untouched. When ``train`` is False (frozen / rollout-only) we require a
+        warm-started draft, freeze its parameters, and skip the optimizer group:
+        the draft is only built so its weights can be streamed to the rollout
+        drafter.
         """
         apply_dflash_monkey_patch(
             module,
@@ -321,9 +340,13 @@ class VeOmniEngine(FSDPEngine):
             device=get_device_id(),
             param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
             shard_fn=self._dflash_shard_fn,
+            require_warmstart=not train,
         )
-        for group in module.dflash_optimizer_param_groups():
-            optimizer.add_param_group(group)
+        if train:
+            for group in module.dflash_optimizer_param_groups():
+                optimizer.add_param_group(group)
+        else:
+            module.dflash_draft.requires_grad_(False)
         log_gpu_memory_usage("After build DFlash draft", logger=logger)
 
     def _get_model_config_path(self):
@@ -381,9 +404,11 @@ class VeOmniEngine(FSDPEngine):
             # Initialize optimizer with model parameters and config settings
             optimizer = self._build_optimizer(module)
             # Build the DFlash draft + dedicated optimizer param group BEFORE the
-            # scheduler so its base lr is tracked by the lr schedule.
-            if self._dflash_train_enabled:
-                self._build_dflash(module, optimizer)
+            # scheduler so its base lr is tracked by the lr schedule. Frozen mode
+            # (present but not trained) builds + freezes the draft without an
+            # optimizer group so it can still be synced to the rollout drafter.
+            if self._dflash_present:
+                self._build_dflash(module, optimizer, train=self._dflash_train_enabled)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -746,7 +771,9 @@ class VeOmniEngine(FSDPEngine):
         # Auxiliary submodules (e.g. the DFlash draft) must not be streamed to the
         # base rollout model; they are emitted separately via iter_drafter_weights.
         aux_prefixes = tuple(getattr(self.module, "_aux_module_prefixes", ()))
-        emit_drafter = self._dflash_train_enabled and hasattr(self.module, "iter_drafter_weights")
+        # Stream the drafter whenever the draft is present (trained or frozen), so the
+        # colocate rollout drafter (load_format="dummy") receives real weights.
+        emit_drafter = self._dflash_present and hasattr(self.module, "iter_drafter_weights")
 
         def param_generator():
             for name, param in params.items():
@@ -821,7 +848,9 @@ class EngineTrainModeCtx(BaseEngineCtx):
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
         if hasattr(self.engine.module, "_dflash_active"):
-            self.engine.module._dflash_active = True
+            # Only activate the draft branch (capture hooks + loss) when training.
+            # In frozen mode the draft is present but never run on the trainer.
+            self.engine.module._dflash_active = self.engine._dflash_train_enabled
         # TODO: Switch to eval mode after Integrating the CI environment
         # VeOmni (ref: https://github.com/ByteDance-Seed/VeOmni/pull/421)
         self.engine.module.train()

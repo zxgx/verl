@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
-# This script is a demo for GRPO training of Qwen3.5-35B-A3B using VeOmniEngine.
-#
-# Environment:
-#   - transformers==5.3.0
-#   - sglang==0.5.9
-#   - flash-linear-attention==0.4.1
-#   - veomni==0.1.9a1
-# Tested configuration:
-#   - Model: Qwen3.5-35B-A3B
-#   - Sequence Parallel (SP): Tested with sp=1 and sp=2 (ulysses_parallel_size).
-
+# pip install --user "flash-linear-attention[cuda]" "causal-conv1d"
+# pip install --user -U huggingface_hub
 set -xeuo pipefail
 
 # ---- user-adjustable ----
@@ -108,6 +99,8 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
+    actor_rollout_ref.rollout.enable_prefix_caching=True \
+    actor_rollout_ref.rollout.enable_chunked_prefill=False \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \

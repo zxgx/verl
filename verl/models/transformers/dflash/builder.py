@@ -106,12 +106,14 @@ def _load_flat_state_dict(local_dir: str) -> dict:
 
 def build_draft_transformer(
     dflash_config: DFlashConfig, dtype: torch.dtype = torch.float32
-) -> tuple[DFlashDraftTransformer, Qwen3Config]:
+) -> tuple[DFlashDraftTransformer, Qwen3Config, bool]:
     """Build (and optionally warm-start) the trainable DFlash draft body.
 
     The body owns no ``embed_tokens`` / ``lm_head`` -- those are shared with the
     base policy at train time and assembled from it at export time. Returns the
-    module on CPU in ``dtype`` along with the resolved draft config.
+    module on CPU in ``dtype``, the resolved draft config, and a ``warm_started``
+    flag indicating whether real weights were loaded from ``draft_model_path``
+    (``False`` means the body is randomly initialized).
     """
     config = build_draft_config(dflash_config)
     transformer = DFlashDraftTransformer(config).to(dtype)
@@ -135,7 +137,7 @@ def build_draft_transformer(
     if not loaded:
         logger.info("DFlash draft initialized from scratch (no warm-start weights found).")
 
-    return transformer, config
+    return transformer, config, loaded
 
 
 def export_dflash_checkpoint(

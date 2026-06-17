@@ -371,3 +371,18 @@ class LLMServerManager:
     async def stop_profile(self):
         """Stop profiling on all rollout replicas."""
         await asyncio.gather(*[replica.stop_profile() for replica in self.rollout_replicas])
+
+    @auto_await
+    async def pop_spec_decode_stats(self) -> dict[str, int]:
+        """Sum and reset engine-level speculative-decoding counters across all replicas.
+
+        Returns ``{num_drafts, num_draft_tokens, num_accepted_tokens}`` accumulated since the last
+        call. vLLM-only; callers should gate on ``rollout.name == 'vllm'`` and spec decoding being
+        enabled before invoking.
+        """
+        totals = {"num_drafts": 0, "num_draft_tokens": 0, "num_accepted_tokens": 0}
+        results = await asyncio.gather(*[replica.pop_spec_decode_stats() for replica in self.rollout_replicas])
+        for res in results:
+            for key in totals:
+                totals[key] += int(res.get(key, 0))
+        return totals

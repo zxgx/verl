@@ -1,25 +1,8 @@
 #!/usr/bin/env bash
-# Demo: GRPO training of Qwen3.5-4B using VeOmniEngine + vLLM rollout, with
-# an integrated DFlash speculative-decoding draft trained on-policy alongside the
-# base policy. The DFlash draft is gradient-isolated from the base model and its
-# weights are exported / live-synced into the vLLM DFlash drafter.
-#
-# This mirrors run_qwen3_5_4b_veomni.sh; the ONLY differences are the DFlash
-# add-on (the DFlash section + DFLASH_CONFIG below, and usp_size=1 which the
-# DFlash branch requires in Phase 1).
-#
-# Environment:
-#   - transformers==5.3.0
-#   - vllm (with DFlash speculative decoding support)
-#   - veomni==0.1.9a1
-# Notes:
-#   - Phase 1 requires ulysses_parallel_size=1 for the DFlash branch.
-#   - dflash.draft_model_path must point to a directory containing the draft
-#     config.json (with a dflash_config block). Weights are optional (warm-start);
-#     when absent the draft is randomly initialized and trained from scratch.
-
+# pip install --user "flash-linear-attention[cuda]" "causal-conv1d"
+# pip install --user -U huggingface_hub
 set -xeuo pipefail
-export PYDEVD_WARN_SLOW_RESOLVE_TIMEOUT=100000000000000
+
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
@@ -54,13 +37,11 @@ gae_lam=0.95
 critic_warmup=0
 
 # ===================================== DFlash =====================================
+dflash_train=${dflash_train:-True}
 dflash_block_size=${dflash_block_size:-16}
-dflash_num_anchors=${dflash_num_anchors:-256}
+dflash_num_anchors=${dflash_num_anchors:-512}
 dflash_lr=${dflash_lr:-6e-4}
 dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
-# vLLM rollout spec-decoding knobs (match the recommended config in
-# https://github.com/z-lab/dflash). The base model predicts the first token, so
-# vLLM only drafts block_size-1 tokens => num_speculative_tokens = block_size - 1.
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
@@ -95,10 +76,10 @@ ACTOR_VEOMNI_CONFIG="
     actor_rollout_ref.actor.veomni.expert_parallel_size=1 \
     actor_rollout_ref.actor.veomni.attn_implementation=flash_attention_2"
 
-# DFlash config (model-level; the rollout inherits via oc.select)
+# DFlash config
 DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.enable=True \
-    actor_rollout_ref.model.dflash.enable_train=True \
+    actor_rollout_ref.model.dflash.enable_train=$dflash_train \
     actor_rollout_ref.model.dflash.enable_rollout=True \
     actor_rollout_ref.model.dflash.draft_model_path=$dflash_draft_path \
     actor_rollout_ref.model.dflash.block_size=$dflash_block_size \
@@ -142,21 +123,17 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
+    actor_rollout_ref.rollout.enable_prefix_caching=True \
+    actor_rollout_ref.rollout.enable_chunked_prefill=False \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
 
-    #  \
-    # actor_rollout_ref.rollout.disable_log_stats=False \
-    # actor_rollout_ref.rollout.prometheus.enable=True \
-    # actor_rollout_ref.rollout.prometheus.port=9090
-# DFlash rollout add-on: speculative decoding needs a larger token budget for the
-# extra draft slots (otherwise vLLM rejects the config with a negative
-# max_num_scheduled_tokens), and the recommended attention backend is flash_attn.
 DFLASH_ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.max_num_batched_tokens=$dflash_max_num_batched_tokens \
+    actor_rollout_ref.rollout.disable_log_stats=False \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend"
 ROLLOUT_CONFIG="$ROLLOUT_CONFIG $DFLASH_ROLLOUT_CONFIG"
 

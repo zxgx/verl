@@ -50,6 +50,15 @@ class DFlashConfig(BaseConfig):
         enable_train: compute the DFlash loss and update the draft during RL.
         enable_rollout: enable DFlash speculative decoding in the rollout engine.
 
+    Frozen draft (enable=True, enable_train=False, enable_rollout=True): the actor
+    engine builds the warm-started draft and streams its weights to the rollout
+    drafter on every weight sync, but computes no draft loss and runs no optimizer
+    step. This is required because the colocate rollout loads with
+    ``load_format="dummy"`` -- without the trainer-side sync the drafter would hold
+    random weights and accept ~0 tokens. Frozen mode requires real weights in
+    ``draft_model_path`` (it fails fast otherwise) and the draft does not adapt as
+    the base policy drifts, so acceptance may decay over a long run.
+
     Draft model:
         draft_model_path: path to a DFlash draft checkpoint directory. Used both
             to warm-start training (when provided) and as the vLLM

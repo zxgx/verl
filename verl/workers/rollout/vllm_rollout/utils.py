@@ -184,13 +184,7 @@ class vLLMColocateWorkerExtension:
 
         The drafter's rotary embedding ``cos_sin_cache`` is a non-persistent
         buffer, so it is not part of the synced weight stream. Under the
-        rollout's dummy-load init path it can be left as all-zeros. A zero
-        cos/sin cache makes RoPE multiply every key by zero
-        (``K = RoPE(k_norm(...))``), so the drafter's attention sees zeroed
-        keys, collapses all parallel-draft positions to an identical output,
-        and emits the same token for every speculative slot -- crippling the
-        acceptance length (~1.0 instead of ~5). Recompute the cache here so the
-        rollout drafter matches a standalone vLLM server.
+        rollout's dummy-load init path it can be left as all-zeros.
         """
         drafter = self._get_drafter_model()
         inner = getattr(drafter, "model", None)
@@ -302,9 +296,7 @@ class vLLMColocateWorkerExtension:
             for model, model_config in self._iter_all_models_with_config():
                 process_weights_after_loading(model, model_config, self.device)
 
-        # The DFlash drafter's RoPE cos/sin cache is a non-persistent buffer that
-        # is not part of the synced weight stream and can be left zeroed by the
-        # dummy-load init path; recompute it so speculative decoding works.
+        # Remove this after vllm support drafter's registered buffer offload/upload via sleep/wake_up.
         if self._use_dflash_drafter_weight_sync():
             self._fix_dflash_drafter_rope()
 

@@ -280,6 +280,7 @@ def apply_dflash_monkey_patch(
     param_dtype: torch.dtype = torch.float32,
     shard_fn: Optional[Callable[[nn.Module], nn.Module]] = None,
     broadcast: bool = True,
+    require_warmstart: bool = False,
 ) -> nn.Module:
     """Attach + wire a DFlash draft trainer onto ``model`` in place.
 
@@ -293,12 +294,23 @@ def apply_dflash_monkey_patch(
             (the caller must then handle gradient averaging).
         broadcast: broadcast freshly-initialized draft params from rank 0 so all
             ranks start identically (skip when warm-started from a shared ckpt).
+        require_warmstart: fail if ``draft_model_path`` did not yield real
+            weights. Used by frozen mode (``enable_train=False``), where a
+            randomly-initialized draft would silently give ~0 acceptance.
     """
     # Locate base decoder layers BEFORE attaching the draft (so the search does
     # not pick up the draft's own decoder layers).
     base_layers = _locate_decoder_layers(model)
 
-    transformer, draft_config = build_draft_transformer(dflash_config, dtype=param_dtype)
+    transformer, draft_config, warm_started = build_draft_transformer(dflash_config, dtype=param_dtype)
+    if require_warmstart and not warm_started:
+        raise ValueError(
+            "DFlash frozen mode (dflash.enable_train=False, dflash.enable_rollout=True) requires a "
+            "warm-started draft, but no weights were loaded from "
+            f"dflash.draft_model_path={dflash_config.draft_model_path!r}. A randomly-initialized frozen "
+            "draft yields ~0 acceptance and no rollout speedup. Point draft_model_path at a directory "
+            "containing the trained draft weights, or set dflash.enable_train=True to train from scratch."
+        )
     if device is not None:
         transformer = transformer.to(device)
 

@@ -182,6 +182,30 @@ def compute_spec_decode_metrics(
     }
 
 
+def compute_spec_decode_metrics_from_engine(stats) -> dict:
+    """Aggregate engine-level speculative-decoding counters into rollout metrics.
+
+    Fallback for vLLM builds that don't expose per-request spec-decode stats: vLLM only reports
+    these engine-wide (``SchedulerStats.spec_decoding_stats``), so we get a single set of summed
+    counters per training step instead of per-request values. ``stats`` is
+    ``{num_drafts, num_draft_tokens, num_accepted_tokens}`` summed across rollout engines.
+
+    Definitions mirror vLLM's own metrics: acceptance rate = accepted / drafted tokens, and mean
+    acceptance length = 1 (always-accepted bonus token) + accepted tokens per draft step.
+    """
+    if not stats:
+        return {}
+    num_drafts = int(stats.get("num_drafts", 0))
+    num_draft_tokens = int(stats.get("num_draft_tokens", 0))
+    num_accepted_tokens = int(stats.get("num_accepted_tokens", 0))
+    if num_draft_tokens <= 0 or num_drafts <= 0:
+        return {}
+    return {
+        "rollout/spec_accept_rate": float(num_accepted_tokens / num_draft_tokens),
+        "rollout/spec_accept_length": float(1.0 + num_accepted_tokens / num_drafts),
+    }
+
+
 def compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -1464,13 +1488,25 @@ class RayPPOTrainer:
                 is_last_step = self.global_steps >= self.total_training_steps
                 with marked_timer("step", timing_raw):
                     # generate a batch
+                    spec_decode_engine_stats = {}
+                    _rollout_cfg = self.config.actor_rollout_ref.rollout
+                    _spec_rollout = _rollout_cfg.name == "vllm" and (
+                        (_rollout_cfg.mtp.enable and _rollout_cfg.mtp.enable_rollout)
+                        or (_rollout_cfg.dflash.enable and _rollout_cfg.dflash.enable_rollout)
+                    )
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.llm_server_manager.start_profile()
+                        if _spec_rollout:
+                            # Discard stats accumulated since the last training rollout (e.g. from
+                            # validation) so the metric reflects only this step's generation.
+                            self.llm_server_manager.pop_spec_decode_stats()
                         combined_gen_output = self.async_rollout_manager.generate_sequences(combined_gen_batch)
                         self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
                             self.llm_server_manager.stop_profile()
+                        if _spec_rollout:
+                            spec_decode_engine_stats = self.llm_server_manager.pop_spec_decode_stats()
 
                         timing_raw.update(combined_gen_output.meta_info["timing"])
                         combined_gen_output.meta_info.pop("timing", None)
@@ -1738,13 +1774,16 @@ class RayPPOTrainer:
                 # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
 
                 # Per-request spec decode metrics.
-                metrics.update(
-                    compute_spec_decode_metrics(
-                        batch.non_tensor_batch.get("spec_num_draft_tokens", None),
-                        batch.non_tensor_batch.get("spec_num_accepted_tokens", None),
-                        batch.non_tensor_batch.get("spec_num_verify_steps", None),
-                    )
+                spec_decode_metrics = compute_spec_decode_metrics(
+                    batch.non_tensor_batch.get("spec_num_draft_tokens", None),
+                    batch.non_tensor_batch.get("spec_num_accepted_tokens", None),
+                    batch.non_tensor_batch.get("spec_num_verify_steps", None),
                 )
+                # Fallback to engine-level counters when per-request stats are unavailable
+                # (e.g. vLLM builds that only expose SchedulerStats.spec_decoding_stats).
+                if not spec_decode_metrics:
+                    spec_decode_metrics = compute_spec_decode_metrics_from_engine(spec_decode_engine_stats)
+                metrics.update(spec_decode_metrics)
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)

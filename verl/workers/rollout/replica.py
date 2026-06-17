@@ -298,6 +298,22 @@ class RolloutReplica(ABC):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
 
+    async def pop_spec_decode_stats(self) -> dict[str, int]:
+        """Sum and reset engine-level speculative-decoding counters across this replica's servers.
+
+        Each server returns ``{num_drafts, num_draft_tokens, num_accepted_tokens}`` (zeros when
+        spec decoding is inactive). Only the vLLM backend implements the underlying server method,
+        so callers must gate on the rollout backend.
+        """
+        totals = {"num_drafts": 0, "num_draft_tokens": 0, "num_accepted_tokens": 0}
+        results = await asyncio.gather(*[server.pop_spec_decode_stats.remote() for server in self.servers])
+        for res in results:
+            if not res:
+                continue
+            for key in totals:
+                totals[key] += int(res.get(key, 0))
+        return totals
+
 
 class RolloutReplicaRegistry:
     """Factory for managing rollout replica implementations."""
