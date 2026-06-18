@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# pip install --user "flash-linear-attention[cuda]" "causal-conv1d"
-# pip install --user -U huggingface_hub
 set -xeuo pipefail
 
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
-usp_size=${usp_size:-4}
+usp_size=${usp_size:-2}
 nnodes=${nnodes:-1}
 
 backend=fsdp2
 model_engine=veomni
-project_name=rl_spec
-exp_name=qwen3_5_4b_reference
+project_name=trial_debug
+exp_name=qwen3_5_4b_baseline
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -43,8 +41,8 @@ actor_model_path=$model_path
 max_prompt_length=$((1024 * 1))
 max_response_length=$((1024 * 2))
 
-train_batch_size=8
-ppo_mini_batch_size=4
+train_batch_size=4
+ppo_mini_batch_size=2
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -53,7 +51,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 8))
-ppo_micro_batch_size_per_gpu=2
+ppo_micro_batch_size_per_gpu=1
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="
@@ -87,10 +85,10 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=1
+infer_tp=4
 infer_dp=1
 infer_ep=1
-gpu_memory_utilization=0.8
+gpu_memory_utilization=0.6
 
 ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.name=$rollout_name \
@@ -99,15 +97,11 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
-    actor_rollout_ref.rollout.enable_prefix_caching=True \
-    actor_rollout_ref.rollout.enable_chunked_prefill=False \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
-
-
 ########################### parameter arrays ###########################
 
 CONFIG=(
