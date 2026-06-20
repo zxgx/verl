@@ -138,7 +138,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=20
+    trainer.total_training_steps=5
 )
 
 EXTRA=(

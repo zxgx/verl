@@ -1,0 +1,406 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Correctness tests for the unified DFlash draft losses (CE / KL / TV).
+
+Covers, for each loss and each backend (``torch`` reference, memory-efficient
+``chunked`` autograd.Function, and the optional ``triton`` fast path):
+
+* forward value -- against an independent closed-form (``F.cross_entropy`` /
+  ``F.kl_div`` / the ``TV = 1 - sum min(p_s, p_t)`` identity), and across
+  several chunk sizes so the chunking itself is exercised;
+* backward -- the analytical gradients w.r.t. the student hidden states and the
+  shared lm_head weight match autograd of the materialized reference, and the
+  (detached) teacher tensors never receive gradient.
+"""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from verl.models.transformers.draft_loss import (
+    DRAFT_LOSS_TYPES,
+    ce_loss,
+    ce_reference,
+    compute_token_loss,
+    e2e_multi_step_tv,
+    kl_loss,
+    kl_reference,
+    student_argmax_and_ce,
+    tv_loss,
+    tv_reference,
+)
+
+M = 37  # supervised draft positions (deliberately not a multiple of chunk sizes)
+H = 48
+V = 130
+
+
+def _make_inputs(device, dtype=torch.float32, seed=0, requires_grad=True):
+    torch.manual_seed(seed)
+    s_h = torch.randn(M, H, device=device, dtype=dtype, requires_grad=requires_grad)
+    t_h = torch.randn(M, H, device=device, dtype=dtype)
+    s_w = (torch.randn(V, H, device=device, dtype=dtype) * 0.05).requires_grad_(requires_grad)
+    t_w = torch.randn(V, H, device=device, dtype=dtype) * 0.05
+    target_ids = torch.randint(0, V, (M,), device=device)
+    return s_h, s_w, t_h, t_w, target_ids
+
+
+# --------------------------------------------------------------------------- #
+# Forward: closed-form references                                             #
+# --------------------------------------------------------------------------- #
+
+
+def test_ce_forward_matches_cross_entropy():
+    s_h, s_w, _, _, target_ids = _make_inputs("cpu", requires_grad=False)
+    logits = (s_h @ s_w.T).float()
+    expected = F.cross_entropy(logits, target_ids, reduction="none")
+    torch.testing.assert_close(ce_reference(s_h, s_w, target_ids), expected)
+
+
+def test_kl_forward_matches_kl_div():
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu", requires_grad=False)
+    s_logp = (s_h @ s_w.T).float().log_softmax(-1)
+    t_logp = (t_h @ t_w.T).float().log_softmax(-1)
+    # forward KL(p_t || p_s) and reverse KL(p_s || p_t) via F.kl_div.
+    fwd = F.kl_div(s_logp, t_logp.exp(), reduction="none").sum(-1)
+    rev = F.kl_div(t_logp, s_logp.exp(), reduction="none").sum(-1)
+    torch.testing.assert_close(kl_reference(s_h, s_w, t_h, t_w, "forward"), fwd, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(kl_reference(s_h, s_w, t_h, t_w, "reverse"), rev, atol=1e-5, rtol=1e-4)
+
+
+def test_tv_forward_identity_and_range():
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu", requires_grad=False)
+    p_s = (s_h @ s_w.T).float().softmax(-1)
+    p_t = (t_h @ t_w.T).float().softmax(-1)
+    tv = tv_reference(s_h, s_w, t_h, t_w)
+    # TV = 1 - sum_v min(p_s, p_t), and lies in [0, 1].
+    torch.testing.assert_close(tv, 1.0 - torch.minimum(p_s, p_t).sum(-1), atol=1e-5, rtol=1e-4)
+    assert (tv >= -1e-6).all() and (tv <= 1.0 + 1e-6).all()
+
+
+# --------------------------------------------------------------------------- #
+# Forward: chunked backend == reference across chunk sizes                    #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("chunk_size", [1, 8, M, 4096])
+def test_chunked_forward_matches_reference(chunk_size):
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", requires_grad=False)
+    torch.testing.assert_close(
+        ce_loss(s_h, s_w, target_ids, chunk_size=chunk_size, backend="chunked"),
+        ce_reference(s_h, s_w, target_ids),
+    )
+    for direction in ("forward", "reverse"):
+        torch.testing.assert_close(
+            kl_loss(s_h, s_w, t_h, t_w, direction, chunk_size=chunk_size, backend="chunked"),
+            kl_reference(s_h, s_w, t_h, t_w, direction),
+            atol=1e-5,
+            rtol=1e-4,
+        )
+    torch.testing.assert_close(
+        tv_loss(s_h, s_w, t_h, t_w, chunk_size=chunk_size, backend="chunked"),
+        tv_reference(s_h, s_w, t_h, t_w),
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Backward: chunked analytical grads == autograd of the reference             #
+# --------------------------------------------------------------------------- #
+
+
+def _grads(loss_vec, s_h, s_w):
+    g = torch.randn_like(loss_vec)
+    dh, dw = torch.autograd.grad((loss_vec * g).sum(), (s_h, s_w), retain_graph=False)
+    return g, dh, dw
+
+
+def _check_backend_grads(make_loss_ref, make_loss_test, seed):
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", seed=seed)
+    ref = make_loss_ref(s_h, s_w, t_h, t_w, target_ids)
+    g = torch.randn_like(ref)
+    dh_ref, dw_ref = torch.autograd.grad((ref * g).sum(), (s_h, s_w))
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    test = make_loss_test(s_h2, s_w2, t_h, t_w, target_ids)
+    dh_t, dw_t = torch.autograd.grad((test * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh_t, dh_ref, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(dw_t, dw_ref, atol=1e-4, rtol=1e-3)
+
+
+def test_ce_chunked_backward():
+    _check_backend_grads(
+        lambda sh, sw, th, tw, ti: ce_reference(sh, sw, ti),
+        lambda sh, sw, th, tw, ti: ce_loss(sh, sw, ti, chunk_size=8, backend="chunked"),
+        seed=1,
+    )
+
+
+@pytest.mark.parametrize("direction", ["forward", "reverse"])
+def test_kl_chunked_backward(direction):
+    _check_backend_grads(
+        lambda sh, sw, th, tw, ti: kl_reference(sh, sw, th, tw, direction),
+        lambda sh, sw, th, tw, ti: kl_loss(sh, sw, th, tw, direction, chunk_size=8, backend="chunked"),
+        seed=2,
+    )
+
+
+def test_tv_chunked_backward():
+    _check_backend_grads(
+        lambda sh, sw, th, tw, ti: tv_reference(sh, sw, th, tw),
+        lambda sh, sw, th, tw, ti: tv_loss(sh, sw, th, tw, chunk_size=8, backend="chunked"),
+        seed=3,
+    )
+
+
+def test_teacher_tensors_do_not_receive_grad():
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu")
+    t_h = t_h.clone().requires_grad_(True)
+    t_w = t_w.clone().requires_grad_(True)
+    loss = kl_loss(s_h, s_w, t_h, t_w, "forward", backend="chunked").sum()
+    loss.backward()
+    assert t_h.grad is None and t_w.grad is None
+
+
+# --------------------------------------------------------------------------- #
+# Dispatch + metrics helpers                                                  #
+# --------------------------------------------------------------------------- #
+
+
+def test_compute_dispatch_matches_individual():
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", requires_grad=False)
+    torch.testing.assert_close(
+        compute_token_loss("ce", s_h, s_w, target_ids=target_ids, backend="chunked"),
+        ce_loss(s_h, s_w, target_ids, backend="chunked"),
+    )
+    torch.testing.assert_close(
+        compute_token_loss("kl", s_h, s_w, teacher_hidden=t_h, teacher_weight=t_w, backend="chunked"),
+        kl_loss(s_h, s_w, t_h, t_w, "forward", backend="chunked"),
+    )
+    torch.testing.assert_close(
+        compute_token_loss("tv", s_h, s_w, teacher_hidden=t_h, teacher_weight=t_w, backend="chunked"),
+        tv_loss(s_h, s_w, t_h, t_w, backend="chunked"),
+    )
+
+
+def test_compute_dispatch_validation():
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu", requires_grad=False)
+    with pytest.raises(ValueError):
+        compute_token_loss("ce", s_h, s_w)  # missing target_ids
+    with pytest.raises(ValueError):
+        compute_token_loss("kl", s_h, s_w, target_ids=None)  # missing teacher
+    with pytest.raises(ValueError):
+        compute_token_loss("bogus", s_h, s_w, teacher_hidden=t_h)
+    assert set(DRAFT_LOSS_TYPES) == {"ce", "kl", "tv"}
+
+
+def test_empty_input_returns_empty():
+    s_h = torch.zeros(0, H, requires_grad=True)
+    s_w = torch.zeros(V, H, requires_grad=True)
+    out = compute_token_loss("kl", s_h, s_w, teacher_hidden=torch.zeros(0, H), teacher_weight=s_w)
+    assert out.shape == (0,)
+
+
+def test_student_argmax_and_ce_matches_dense():
+    s_h, s_w, _, _, target_ids = _make_inputs("cpu", requires_grad=False)
+    correct, ce = student_argmax_and_ce(s_h, s_w, target_ids, chunk_size=8)
+    logits = (s_h @ s_w.T).float()
+    torch.testing.assert_close(ce, F.cross_entropy(logits, target_ids, reduction="none"))
+    assert torch.equal(correct, logits.argmax(-1) == target_ids)
+
+
+# --------------------------------------------------------------------------- #
+# End-to-end multi-step TV loss (Bebop arXiv:2606.12370 Eq. 13)               #
+# --------------------------------------------------------------------------- #
+
+
+def _e2e_ref(tv, valid):
+    """Independent Eq.13 reference over the contiguous valid prefix of each block:
+    ``L = 1 - (1/gamma) * sum_{j<=gamma} prod_{i<=j} (1 - tv_i)``."""
+    n, k = tv.shape
+    losses, gammas = [], []
+    for row in range(n):
+        prod = tv.new_tensor(1.0)
+        acc = tv.new_tensor(0.0)
+        g = 0
+        for col in range(k):
+            if float(valid[row, col]) < 0.5:
+                break  # verification accepts only the contiguous prefix
+            prod = prod * (1.0 - tv[row, col])
+            acc = acc + prod
+            g += 1
+        losses.append(1.0 - acc / max(g, 1))
+        gammas.append(float(g))
+    return torch.stack(losses), torch.tensor(gammas)
+
+
+def test_e2e_tv_forward_matches_reference():
+    torch.manual_seed(0)
+    tv = torch.rand(5, 4)
+    valid = torch.ones(5, 4)
+    valid[1, 2:] = 0  # truncated mid-block
+    valid[3, :] = 0  # empty block -> gamma 0
+    valid[4, 1:] = 0  # single valid step
+    e2e, gamma = e2e_multi_step_tv(tv, valid)
+    ref_e, ref_g = _e2e_ref(tv, valid)
+    torch.testing.assert_close(e2e, ref_e, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(gamma, ref_g)
+
+
+def test_e2e_tv_closed_form_two_steps():
+    # L = 1 - (a1 + a1 a2) / 2 with a_i = 1 - tv_i.
+    tv = torch.tensor([[0.2, 0.5]])
+    a1, a2 = 0.8, 0.5
+    e2e, gamma = e2e_multi_step_tv(tv, torch.ones(1, 2))
+    expect = torch.tensor([1.0 - (a1 + a1 * a2) / 2])
+    torch.testing.assert_close(e2e, expect, atol=1e-6, rtol=1e-5)
+    assert float(gamma[0]) == 2.0
+
+
+def test_e2e_tv_ignores_tv_at_invalid_steps():
+    # A garbage TV value on an invalid (masked) step must not change the loss.
+    tv = torch.tensor([[0.3, 0.7, 5.0]])  # step 3 invalid, value should be ignored
+    valid = torch.tensor([[1.0, 1.0, 0.0]])
+    e2e, gamma = e2e_multi_step_tv(tv, valid)
+    ref, _ = _e2e_ref(tv, valid)
+    torch.testing.assert_close(e2e, ref, atol=1e-6, rtol=1e-5)
+    assert float(gamma[0]) == 2.0
+
+
+def test_e2e_tv_weights_earlier_steps_more():
+    # The same TV reduction on an earlier step lowers e2e loss more than on a
+    # later step (it appears in more acceptance-product terms).
+    base = torch.full((1, 3), 0.4)
+    improve_early = base.clone()
+    improve_early[0, 0] = 0.1
+    improve_late = base.clone()
+    improve_late[0, 2] = 0.1
+    valid = torch.ones(1, 3)
+    early, _ = e2e_multi_step_tv(improve_early, valid)
+    late, _ = e2e_multi_step_tv(improve_late, valid)
+    assert float(early) < float(late)
+
+
+def test_e2e_tv_backward_matches_reference():
+    torch.manual_seed(1)
+    tv0 = torch.rand(6, 5)
+    valid = torch.ones(6, 5)
+    valid[2, 3:] = 0
+    valid[5, :] = 0
+    tv = tv0.clone().requires_grad_(True)
+    tv_ref = tv0.clone().requires_grad_(True)
+    grad_seed = torch.randn(6)
+    e2e, _ = e2e_multi_step_tv(tv, valid)
+    (e2e * grad_seed).sum().backward()
+    ref, _ = _e2e_ref(tv_ref, valid)
+    (ref * grad_seed).sum().backward()
+    torch.testing.assert_close(tv.grad, tv_ref.grad, atol=1e-5, rtol=1e-4)
+
+
+# --------------------------------------------------------------------------- #
+# Triton backend (GPU)                                                        #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("loss_type", ["ce", "kl_forward", "kl_reverse", "tv"])
+def test_triton_matches_reference_forward_backward(loss_type):
+    device = "cuda"
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs(device, seed=7)
+
+    if loss_type == "ce":
+        ref = ce_reference(s_h, s_w, target_ids)
+        test = ce_loss(s_h.detach().requires_grad_(True), s_w, target_ids, backend="triton")
+    elif loss_type.startswith("kl"):
+        direction = loss_type.split("_")[1]
+        ref = kl_reference(s_h, s_w, t_h, t_w, direction)
+    else:
+        ref = tv_reference(s_h, s_w, t_h, t_w)
+
+    # Recompute the test loss on cloned leaves so grads are independent.
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    if loss_type == "ce":
+        test = ce_loss(s_h2, s_w2, target_ids, backend="triton")
+    elif loss_type.startswith("kl"):
+        test = kl_loss(s_h2, s_w2, t_h, t_w, loss_type.split("_")[1], backend="triton")
+    else:
+        test = tv_loss(s_h2, s_w2, t_h, t_w, backend="triton")
+
+    torch.testing.assert_close(test, ref, atol=1e-4, rtol=1e-3)
+
+    g = torch.randn_like(ref)
+    dh_ref, dw_ref = torch.autograd.grad((ref * g).sum(), (s_h, s_w))
+    dh_t, dw_t = torch.autograd.grad((test * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh_t, dh_ref, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(dw_t, dw_ref, atol=1e-3, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("big_v", [9000, 32011])
+def test_triton_large_vocab_tiling(big_v):
+    """Vocab larger than BLOCK_V exercises the online (multi-tile) reductions."""
+    device = "cuda"
+    torch.manual_seed(11)
+    m, h = 17, 32
+    s_h = torch.randn(m, h, device=device, requires_grad=True)
+    s_w = torch.randn(big_v, h, device=device) * 0.03
+    t_h = torch.randn(m, h, device=device)
+    t_w = torch.randn(big_v, h, device=device) * 0.03
+    target_ids = torch.randint(0, big_v, (m,), device=device)
+
+    def ce_ref():
+        return ce_reference(s_h, s_w, target_ids)
+
+    def ce_tri(x):
+        return ce_loss(x, s_w, target_ids, backend="triton")
+
+    def kl_ref():
+        return kl_reference(s_h, s_w, t_h, t_w, "forward")
+
+    def kl_tri(x):
+        return kl_loss(x, s_w, t_h, t_w, "forward", backend="triton")
+
+    def tv_ref():
+        return tv_reference(s_h, s_w, t_h, t_w)
+
+    def tv_tri(x):
+        return tv_loss(x, s_w, t_h, t_w, backend="triton")
+
+    for name, ref_fn, tri in (("ce", ce_ref, ce_tri), ("kl", kl_ref, kl_tri), ("tv", tv_ref, tv_tri)):
+        ref = ref_fn()
+        x = s_h.detach().clone().requires_grad_(True)
+        out = tri(x)
+        torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-3, msg=f"{name} forward (V={big_v})")
+        gh_ref = torch.autograd.grad(ref.sum(), s_h, retain_graph=True)[0]
+        gh = torch.autograd.grad(out.sum(), x)[0]
+        torch.testing.assert_close(gh, gh_ref, atol=1e-3, rtol=1e-2, msg=f"{name} backward (V={big_v})")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="bf16 path is GPU-only")
+@pytest.mark.parametrize("backend", ["chunked", "triton"])
+def test_bf16_hidden_matches_reference(backend):
+    """Real draft hidden states are bf16; chunked/triton must match the fp32 reference."""
+    device = "cuda"
+    torch.manual_seed(13)
+    s_h32 = torch.randn(M, H, device=device)
+    s_w = torch.randn(V, H, device=device) * 0.05
+    t_h = torch.randn(M, H, device=device)
+    t_w = torch.randn(V, H, device=device) * 0.05
+    s_h_bf = s_h32.to(torch.bfloat16).requires_grad_(True)
+    ref = kl_reference(s_h_bf, s_w, t_h, t_w, "forward")
+    out = kl_loss(s_h_bf.detach().clone().requires_grad_(True), s_w, t_h, t_w, "forward", backend=backend)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)

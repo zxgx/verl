@@ -42,7 +42,9 @@ dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
-
+dflash_loss_type=${dflash_loss_type:-ce}
+dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data/Model =====================================
 train_files=$data_path/train.parquet
 test_files=$data_path/test.parquet
@@ -83,6 +85,9 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.num_anchors=$dflash_num_anchors \
     actor_rollout_ref.model.dflash.loss_decay_gamma=$dflash_loss_decay_gamma \
     actor_rollout_ref.model.dflash.lr=$dflash_lr \
+    actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
+    actor_rollout_ref.model.dflash.kl_direction=$dflash_kl_direction \
+    actor_rollout_ref.model.dflash.loss_backend=$dflash_loss_backend \
     actor_rollout_ref.model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens"
 # ---- end user-adjustable ----
 
@@ -167,7 +172,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=20
+    trainer.total_training_steps=5
 )
 
 EXTRA=(

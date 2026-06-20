@@ -10,7 +10,7 @@ nnodes=${nnodes:-4}
 
 backend=fsdp2
 model_engine=veomni
-project_name=rl_spec
+project_name=rl_spec_loss
 exp_name=qwen3_5_35b_a3b_baseline
 export NCCL_DEBUG=WARN
 
@@ -42,8 +42,8 @@ actor_model_path=$model_path
 max_prompt_length=$((1024 * 1))
 max_response_length=$((1024 * 2))
 
-train_batch_size=4
-ppo_mini_batch_size=2
+train_batch_size=128
+ppo_mini_batch_size=32
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -87,9 +87,9 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=4
+infer_tp=8
 infer_dp=1
-infer_ep=1
+infer_ep=8
 gpu_memory_utilization=0.6
 
 ROLLOUT_CONFIG="
@@ -140,7 +140,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=20
+    trainer.total_training_steps=100
 )
 
 EXTRA=(

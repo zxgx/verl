@@ -75,6 +75,32 @@ class DFlashConfig(BaseConfig):
         loss_coef: scaling factor applied to the DFlash loss before backward.
         max_grad_norm: gradient clip for the draft parameter group.
 
+    Draft-supervision loss (verl/models/transformers/draft_loss.py):
+        loss_type: which objective supervises the draft.
+            ``"ce"`` (default) is the original hard-label cross-entropy against
+            the realized next token. ``"kl"`` / ``"tv"`` instead distill the base
+            policy's (teacher) next-token distribution into the draft so it tracks
+            the target during RL drift, which is what speculative acceptance
+            rewards (TV gives the exact per-token acceptance objective).
+            ``"e2e_tv"`` is the end-to-end multi-step TV loss (Bebop,
+            arXiv:2606.12370 Eq. 13): it composes the per-step TV distances within
+            a block into ``1 - (1/gamma) sum_j prod_{i<=j} (1 - d_TV_i)``, directly
+            optimizing the (rejection-sampling) acceptance *length* rather than an
+            independently decayed per-position TV. The ``kl`` / ``tv`` / ``e2e_tv``
+            paths capture the base model's final pre-logit hidden state and reuse
+            the shared (detached) ``lm_head`` to form the teacher distribution, so
+            no extra teacher model is needed.
+        kl_direction: ``"forward"`` (``KL(p_t||p_s)``, mode-covering, default) or
+            ``"reverse"`` (``KL(p_s||p_t)``, mode-seeking). Used only for
+            ``loss_type="kl"``.
+        loss_temperature / loss_teacher_temperature: student / teacher softmax
+            temperatures for the distillation losses.
+        loss_backend: ``"chunked"`` (default, memory-efficient autograd), ``"torch"``
+            (materialized reference) or ``"triton"`` (fused kernel; falls back is
+            the caller's responsibility). All three are numerically equivalent.
+        loss_chunk_size: vocab-streaming token chunk for the chunked / triton
+            backends.
+
     Optimization:
         lr: learning rate for the dedicated DFlash parameter group.
         weight_decay: weight decay for the DFlash parameter group.
@@ -101,6 +127,13 @@ class DFlashConfig(BaseConfig):
     loss_coef: float = 1.0
     max_grad_norm: float = 1.0
 
+    loss_type: str = "ce"
+    kl_direction: str = "forward"
+    loss_temperature: float = 1.0
+    loss_teacher_temperature: float = 1.0
+    loss_backend: str = "chunked"
+    loss_chunk_size: int = 1024
+
     lr: float = 6e-4
     weight_decay: float = 0.0
 
@@ -112,6 +145,16 @@ class DFlashConfig(BaseConfig):
     num_speculative_tokens: Optional[int] = None
 
     drafter_weight_prefix: str = "dflash_drafter."
+
+    def __post_init__(self):
+        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv"):
+            raise ValueError(f"dflash.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
+        if self.kl_direction not in ("forward", "reverse"):
+            raise ValueError(f"dflash.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
+        if self.loss_backend not in ("chunked", "torch", "triton"):
+            raise ValueError(
+                f"dflash.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"
+            )
 
 
 @dataclass

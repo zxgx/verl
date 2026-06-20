@@ -5,14 +5,14 @@ set -xeuo pipefail
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B-DFlash}
-usp_size=${usp_size:-2}
-ep_size=${ep_size:-1}
+usp_size=${usp_size:-8}
+ep_size=${ep_size:-8}
 nnodes=${nnodes:-4}
 
 backend=fsdp2
 model_engine=veomni
-project_name=rl_spec
-exp_name=qwen3_5_35b_a3b_dflash
+project_name=rl_spec_loss
+exp_name=qwen3_5_35b_a3b_dflash_ce
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -43,7 +43,9 @@ dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
-
+dflash_loss_type=${dflash_loss_type:-ce}
+dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data/Model =====================================
 train_files=$data_path/train.parquet
 test_files=$data_path/test.parquet
@@ -53,8 +55,8 @@ actor_model_path=$model_path
 max_prompt_length=$((1024 * 1))
 max_response_length=$((1024 * 2))
 
-train_batch_size=4
-ppo_mini_batch_size=2
+train_batch_size=128
+ppo_mini_batch_size=32
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -85,6 +87,9 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.num_anchors=$dflash_num_anchors \
     actor_rollout_ref.model.dflash.loss_decay_gamma=$dflash_loss_decay_gamma \
     actor_rollout_ref.model.dflash.lr=$dflash_lr \
+    actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
+    actor_rollout_ref.model.dflash.kl_direction=$dflash_kl_direction \
+    actor_rollout_ref.model.dflash.loss_backend=$dflash_loss_backend \
     actor_rollout_ref.model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens"
 # ---- end user-adjustable ----
 
@@ -110,9 +115,9 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG $DFLASH_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=4
+infer_tp=8
 infer_dp=1
-infer_ep=1
+infer_ep=8
 gpu_memory_utilization=0.6
 
 ROLLOUT_CONFIG="
@@ -131,7 +136,8 @@ ROLLOUT_CONFIG="
 DFLASH_ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.max_num_batched_tokens=$dflash_max_num_batched_tokens \
     actor_rollout_ref.rollout.disable_log_stats=False \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend"
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.all2all_backend=deepep_low_latency"
 ROLLOUT_CONFIG="$ROLLOUT_CONFIG $DFLASH_ROLLOUT_CONFIG"
 ########################### parameter arrays ###########################
 
@@ -169,7 +175,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=20
+    trainer.total_training_steps=100
 )
 
 EXTRA=(

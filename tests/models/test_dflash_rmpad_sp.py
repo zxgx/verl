@@ -352,6 +352,96 @@ def test_position_ids_matches_recomputed_cpu():
         assert abs(metrics_pos[key] - val) < 1e-6, f"metric {key} differs with explicit position_ids"
 
 
+# --------------------------------------------------------------------------- #
+# 5. KL / TV distillation losses end-to-end through dflash_train_forward (CPU) #
+# --------------------------------------------------------------------------- #
+
+
+def _distill_forward_kwargs(device, draft, embed, lm_weight, loss_type, backend):
+    """Common kwargs for a KL/TV/CE distillation forward, with a teacher signal."""
+    input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs(device, len(draft.target_layer_ids), seed=1)
+    total_nnz = input_ids.shape[0]
+    torch.manual_seed(99)
+    # A stand-in base final pre-logit hidden state (the teacher distribution source).
+    target_final_hidden = torch.randn(total_nnz, HIDDEN_SIZE, device=device)
+    return dict(
+        draft_transformer=draft,
+        input_ids=input_ids,
+        target_hidden=target_hidden,
+        loss_mask=loss_mask,
+        cu_seqlens=cu_seqlens,
+        embed_fn=_embed_fn(embed),
+        logits_fn=_logits_fn(lm_weight),
+        mask_token_id=MASK_TOKEN_ID,
+        block_size=BLOCK_SIZE,
+        num_anchors=8,
+        loss_decay_gamma=7.0,
+        attention_backend="sdpa",
+        anchor_seed=2024,
+        loss_type=loss_type,
+        lm_head_weight=lm_weight.detach(),
+        target_final_hidden=target_final_hidden,
+        loss_backend=backend,
+        loss_chunk_size=8,
+    )
+
+
+@pytest.mark.parametrize("loss_type", ["kl", "tv", "e2e_tv"])
+@pytest.mark.parametrize("backend", ["chunked", "torch"])
+def test_distillation_loss_forward_backward_cpu(loss_type, backend):
+    """KL/TV/e2e_tv losses produce a finite loss, the new metrics, and draft (not teacher) grads."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.train()
+    kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, loss_type, backend)
+
+    draft.zero_grad(set_to_none=True)
+    loss, metrics = dflash_train_forward(**kwargs)
+    assert loss is not None and torch.isfinite(loss)
+    for key in ("dflash/accuracy", "dflash/loss", "dflash/ce", "dflash/acceptance_length"):
+        assert key in metrics
+
+    loss.backward()
+    draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
+    assert draft_grad > 0, "draft body received no gradient from the distillation loss"
+    # The shared lm_head weight is fed in detached -> must never accumulate grad.
+    assert lm_weight.grad is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("loss_type", ["kl", "tv"])
+def test_distillation_loss_triton_backend_gpu(loss_type):
+    """End-to-end KL/TV through dflash_train_forward on the triton backend matches chunked."""
+    device = torch.device("cuda")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.eval()
+
+    def run(backend):
+        draft.zero_grad(set_to_none=True)
+        kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, loss_type, backend)
+        loss, _ = dflash_train_forward(**kwargs)
+        loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in draft.named_parameters() if p.grad is not None}
+        return loss.detach(), grads
+
+    loss_c, grads_c = run("chunked")
+    loss_t, grads_t = run("triton")
+    torch.testing.assert_close(loss_t, loss_c, atol=1e-4, rtol=1e-3)
+    assert grads_c, "expected draft gradients"
+    for name in grads_c:
+        torch.testing.assert_close(grads_t[name], grads_c[name], atol=1e-3, rtol=1e-2, msg=f"grad mismatch {name}")
+
+
+def test_distillation_requires_teacher_signal_cpu():
+    """KL/TV without target_final_hidden / lm_head_weight fails fast."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, "kl", "chunked")
+    kwargs["target_final_hidden"] = None
+    with pytest.raises(ValueError):
+        dflash_train_forward(**kwargs)
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="SP gradient equivalence test requires >= 2 GPUs")
 def test_sp_partition_gradient_equivalence():
     world_size = 2

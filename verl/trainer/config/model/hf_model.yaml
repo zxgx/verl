@@ -117,6 +117,20 @@ dflash:
   lr: 6e-4
   weight_decay: 0.0
 
+  # Draft-supervision objective: "ce" (hard-label cross-entropy, default), "kl",
+  # "tv" (distill the base model's next-token distribution into the draft) or
+  # "e2e_tv" (end-to-end multi-step TV loss, Bebop arXiv:2606.12370 Eq. 13).
+  loss_type: ce
+  # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
+  kl_direction: forward
+  # Student / teacher softmax temperatures for the kl / tv distillation losses.
+  loss_temperature: 1.0
+  loss_teacher_temperature: 1.0
+  # Loss backend: "chunked" (memory-efficient autograd, default), "torch", "triton".
+  loss_backend: chunked
+  # Vocab-streaming token chunk size for the chunked / triton backends.
+  loss_chunk_size: 1024
+
   mask_token_id: null
   target_layer_ids: null
 

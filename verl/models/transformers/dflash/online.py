@@ -287,6 +287,14 @@ def dflash_train_forward(
     sp_rank: int = 0,
     anchor_seed: Optional[int] = None,
     position_ids: Optional[torch.Tensor] = None,
+    loss_type: str = "ce",
+    lm_head_weight: Optional[torch.Tensor] = None,
+    target_final_hidden: Optional[torch.Tensor] = None,
+    kl_direction: str = "forward",
+    loss_temperature: float = 1.0,
+    loss_teacher_temperature: float = 1.0,
+    loss_backend: str = "chunked",
+    loss_chunk_size: int = 1024,
 ):
     """Run one parallel-block DFlash training forward on packed (rmpad) inputs.
 
@@ -320,6 +328,23 @@ def dflash_train_forward(
             from ``cu_seqlens`` (identical for the standard rmpad layout). Draft
             block positions are derived as ``pos[anchor] + [0..block_size)`` so a
             block stays RoPE-contiguous even when it runs past the sample end.
+        loss_type: draft-supervision objective -- ``"ce"`` (default hard-label
+            cross-entropy), ``"kl"`` / ``"tv"`` (distill the base policy's
+            next-token distribution), or ``"e2e_tv"`` (end-to-end multi-step TV
+            loss, Eq. 13: per-step TV composed into the per-block acceptance
+            length); see ``draft_loss.py``.
+        lm_head_weight: ``(V, H)`` detached shared output projection. Required for
+            the ``kl`` / ``tv`` / ``e2e_tv`` distillation losses (used for both the
+            student and teacher logits). When ``None`` the legacy ``logits_fn``
+            cross-entropy path is used (``loss_type`` must then be ``"ce"``).
+        target_final_hidden: ``(total_nnz, H)`` detached base final pre-logit
+            hidden states (already SP-gathered). The teacher next-token
+            distribution for predicting position ``p`` is
+            ``softmax(target_final_hidden[p-1] @ lm_head_weight.T)``. Required for
+            ``kl`` / ``tv`` / ``e2e_tv``.
+        kl_direction / loss_temperature / loss_teacher_temperature / loss_backend /
+            loss_chunk_size: distillation-loss hyper-parameters forwarded to
+            ``compute_token_loss``.
 
     Returns:
         ``(loss, metrics)``. ``loss`` is a scalar tensor; ``metrics`` is a dict of
@@ -404,24 +429,49 @@ def dflash_train_forward(
     if loss_decay_gamma is not None and loss_decay_gamma > 0:
         weight = weight * torch.exp(-(pos_in_block - 1).clamp(min=0).float() / loss_decay_gamma)
 
-    # Project + run CE only on supervised rows: at large vocab the anchor row, padded
+    # Run the loss only on supervised rows: at large vocab the anchor row, padded
     # blocks and non-response tokens are a large fraction we should never matmul.
     keep_idx = torch.nonzero(eval_mask.reshape(-1), as_tuple=False).flatten()
     flat_targets = target_ids.reshape(-1)
     flat_weight = weight.reshape(-1)
+    flat_label_indices = safe_label_indices.reshape(-1)
     if keep_idx.numel() > 0:
-        kept_logits = logits_fn(flat_hidden.index_select(0, keep_idx))  # (M, V)
+        kept_hidden = flat_hidden.index_select(0, keep_idx)  # (M, H) gradient-bearing
         kept_targets = flat_targets.index_select(0, keep_idx)
         kept_weight = flat_weight.index_select(0, keep_idx)
-        loss_per_token = F.cross_entropy(kept_logits, kept_targets, reduction="none")
-        numerator = (loss_per_token * kept_weight).sum()
-        weight_sum = kept_weight.sum()
-        pred_correct = kept_logits.argmax(dim=-1) == kept_targets
+        loss_per_token, pred_correct, ce_per_token = _compute_token_loss(
+            loss_type=loss_type,
+            kept_hidden=kept_hidden,
+            kept_targets=kept_targets,
+            kept_label_indices=flat_label_indices.index_select(0, keep_idx),
+            logits_fn=logits_fn,
+            lm_head_weight=lm_head_weight,
+            target_final_hidden=target_final_hidden,
+            kl_direction=kl_direction,
+            loss_temperature=loss_temperature,
+            loss_teacher_temperature=loss_teacher_temperature,
+            loss_backend=loss_backend,
+            loss_chunk_size=loss_chunk_size,
+        )
+        if loss_type == "e2e_tv":
+            # End-to-end multi-step TV: compose per-step TV into the per-block
+            # acceptance-length objective (Eq. 13). The fixed position decay is
+            # intentionally bypassed -- e2e TV carries its own dynamic weighting.
+            numerator, weight_sum = _aggregate_e2e_tv(
+                tv_per_token=loss_per_token,
+                keep_idx=keep_idx,
+                n_own=anchor_abs.shape[0],
+                block_size=block_size,
+            )
+        else:
+            numerator = (loss_per_token * kept_weight).sum()
+            weight_sum = kept_weight.sum()
     else:
         # Degenerate micro-batch (every block padded out): zero loss kept on-graph.
         numerator = flat_hidden.sum() * 0.0
         weight_sum = flat_hidden.new_zeros(())
         loss_per_token = flat_hidden.new_zeros(0)
+        ce_per_token = flat_hidden.new_zeros(0)
         pred_correct = torch.zeros(0, dtype=torch.bool, device=device)
 
     # Global denominator (sum of weights over ALL blocks) for SP correctness.
@@ -438,6 +488,7 @@ def dflash_train_forward(
         keep_idx=keep_idx,
         pred_correct=pred_correct,
         loss_per_token=loss_per_token,
+        ce_per_token=ce_per_token,
         n_own=anchor_abs.shape[0],
         keep=keep,
         block_size=block_size,
@@ -447,11 +498,106 @@ def dflash_train_forward(
     return loss, metrics
 
 
+def _aggregate_e2e_tv(*, tv_per_token, keep_idx, n_own, block_size):
+    """Compose per-step TV distances into the per-block e2e multi-step TV loss.
+
+    Scatters the kept (supervised) per-step TV distances back onto a dense
+    ``(n_own, block_size - 1)`` block grid (step ``k`` -> column ``k - 1``; the
+    anchor ``k == 0`` is excluded), marks the supervised slots valid, and applies
+    Eq. 13 per block via :func:`draft_loss.e2e_multi_step_tv`. Returns the
+    ``(numerator, weight_sum)`` pair where ``numerator`` is the summed per-block
+    e2e loss and ``weight_sum`` is the count of blocks with >= 1 valid step, so
+    the existing SP / FSDP normalization reduces it to a mean over blocks.
+    """
+    from ..draft_loss import e2e_multi_step_tv
+
+    k = block_size - 1
+    if k <= 0 or tv_per_token.numel() == 0:
+        return tv_per_token.sum() * 0.0, tv_per_token.new_zeros(())
+    pos = keep_idx % block_size  # 1..block_size-1 (anchor excluded upstream)
+    blk = keep_idx // block_size
+    slot = blk * k + (pos - 1)
+    tv_grid = tv_per_token.new_zeros(n_own * k).index_put((slot,), tv_per_token).view(n_own, k)
+    valid_grid = (
+        tv_per_token.new_zeros(n_own * k).index_put((slot,), torch.ones_like(tv_per_token)).view(n_own, k)
+    )
+    e2e, gamma = e2e_multi_step_tv(tv_grid, valid_grid)
+    block_has = (gamma > 0).to(e2e.dtype)
+    return (e2e * block_has).sum(), block_has.sum()
+
+
+def _compute_token_loss(
+    *,
+    loss_type: str,
+    kept_hidden: torch.Tensor,
+    kept_targets: torch.Tensor,
+    kept_label_indices: torch.Tensor,
+    logits_fn: Callable[[torch.Tensor], torch.Tensor],
+    lm_head_weight: Optional[torch.Tensor],
+    target_final_hidden: Optional[torch.Tensor],
+    kl_direction: str,
+    loss_temperature: float,
+    loss_teacher_temperature: float,
+    loss_backend: str,
+    loss_chunk_size: int,
+):
+    """Per-token draft loss + (argmax-correct, hard-CE) metrics on supervised rows.
+
+    ``loss_type="ce"`` keeps the legacy ``logits_fn`` cross-entropy path bit-for-bit
+    when ``lm_head_weight`` is not supplied (so existing callers / tests are
+    unchanged). Otherwise the unified ``compute_token_loss`` is used; for
+    ``kl`` / ``tv`` the teacher next-token distribution at predicted position ``p``
+    is read from ``target_final_hidden[p - 1]`` (the base final hidden that the
+    shared ``lm_head`` turns into the teacher logits).
+    """
+    from ..draft_loss import compute_token_loss, student_argmax_and_ce
+
+    # Legacy CE path: reuse one (M, V) projection for loss + metrics.
+    if loss_type == "ce" and lm_head_weight is None:
+        kept_logits = logits_fn(kept_hidden)
+        loss_per_token = F.cross_entropy(kept_logits, kept_targets, reduction="none")
+        with torch.no_grad():
+            pred_correct = kept_logits.argmax(dim=-1) == kept_targets
+            ce_per_token = loss_per_token.detach()
+        return loss_per_token, pred_correct, ce_per_token
+
+    if lm_head_weight is None:
+        raise ValueError(f"DFlash loss_type={loss_type!r} requires lm_head_weight to be provided.")
+
+    teacher_hidden = None
+    if loss_type in ("kl", "tv", "e2e_tv"):
+        if target_final_hidden is None:
+            raise ValueError(f"DFlash loss_type={loss_type!r} requires target_final_hidden (base final hidden states).")
+        # Teacher for predicting absolute position p is the base next-token dist at p-1.
+        teacher_idx = (kept_label_indices - 1).clamp(min=0)
+        teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
+
+    # e2e_tv supervises per-step TV; the multi-step block composition (Eq. 13) is
+    # applied by the caller. Here we just produce the per-position TV distances.
+    per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
+    loss_per_token = compute_token_loss(
+        per_token_loss_type,
+        kept_hidden,
+        lm_head_weight,
+        target_ids=kept_targets,
+        teacher_hidden=teacher_hidden,
+        teacher_weight=lm_head_weight,
+        temperature=loss_temperature,
+        teacher_temperature=loss_teacher_temperature,
+        kl_direction=kl_direction,
+        chunk_size=loss_chunk_size,
+        backend=loss_backend,
+    )
+    pred_correct, ce_per_token = student_argmax_and_ce(kept_hidden, lm_head_weight, kept_targets, loss_chunk_size)
+    return loss_per_token, pred_correct, ce_per_token
+
+
 def _compute_metrics(
     *,
     keep_idx,
     pred_correct,
     loss_per_token,
+    ce_per_token,
     n_own,
     keep,
     block_size,
@@ -461,9 +607,12 @@ def _compute_metrics(
     """Prediction metrics over the supervised (kept) rows, SP-reduced once.
 
     ``keep_idx`` indexes the flattened ``(n_own, block_size)`` grid; per-block
-    position is ``keep_idx % block_size``. We scatter the kept correctness / CE into
-    per-position vectors and rebuild a dense correctness grid for the acceptance
-    length, then sum-reduce everything in a single all-reduce + host transfer.
+    position is ``keep_idx % block_size``. We scatter the kept correctness / loss /
+    hard-CE into per-position vectors and rebuild a dense correctness grid for the
+    acceptance length, then sum-reduce everything in a single all-reduce + host
+    transfer. ``loss_per_token`` is the actual training objective (CE / KL / TV);
+    ``ce_per_token`` is the hard-label cross-entropy logged as ``dflash/ce`` so the
+    different loss types stay comparable.
     """
     device = keep.device
     with torch.no_grad():
@@ -471,6 +620,7 @@ def _compute_metrics(
         correct_f = pred_correct.float()
         pos_correct = torch.zeros(block_size, device=device).scatter_add_(0, pos, correct_f)
         pos_loss = torch.zeros(block_size, device=device).scatter_add_(0, pos, loss_per_token.float())
+        pos_ce = torch.zeros(block_size, device=device).scatter_add_(0, pos, ce_per_token.float())
         pos_eval = torch.zeros(block_size, device=device).scatter_add_(0, pos, torch.ones_like(correct_f))
 
         # Acceptance length: 1 (base token) + leading run of correct draft tokens.
@@ -480,17 +630,21 @@ def _compute_metrics(
         block_valid = keep.float()
         acc = torch.stack([((1.0 + accepted) * block_valid).sum(), block_valid.sum()])
 
-        stats = torch.cat([pos_correct, pos_loss, pos_eval, acc])
+        stats = torch.cat([pos_correct, pos_loss, pos_ce, pos_eval, acc])
         if partition_mode and sp_group is not None:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=sp_group)
         stats = stats.tolist()
 
-    pc, pl, pe = stats[:block_size], stats[block_size : 2 * block_size], stats[2 * block_size : 3 * block_size]
+    pc = stats[:block_size]
+    pl = stats[block_size : 2 * block_size]
+    pce = stats[2 * block_size : 3 * block_size]
+    pe = stats[3 * block_size : 4 * block_size]
     acc_num, acc_den = stats[-2], stats[-1]
     total_eval = sum(pe) or 1.0
     metrics = {
         "dflash/accuracy": sum(pc) / total_eval,
         "dflash/loss": sum(pl) / total_eval,
+        "dflash/ce": sum(pce) / total_eval,
         "dflash/acceptance_length": acc_num / (acc_den or 1.0),
     }
     # Draft position k (1..block_size-1) predicts next_{k+1}.

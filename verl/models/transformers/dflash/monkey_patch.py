@@ -125,6 +125,52 @@ def _make_capture_hook(model: nn.Module, layer_id: int):
     return hook
 
 
+def _locate_final_norm(model: nn.Module) -> Optional[nn.Module]:
+    """Locate the base model's final pre-logit norm (the lm_head input producer).
+
+    The teacher next-token distribution for the KL / TV draft losses is
+    ``softmax(final_norm_output @ lm_head.T)``. The final norm is the RMSNorm that
+    sits right after the decoder stack inside the text backbone, so we locate it as
+    the ``norm`` sibling of the decoder-layer ``ModuleList`` found by
+    :func:`_locate_decoder_layers`. This handles the multimodal nesting used by
+    e.g. Qwen3.5 (``model.model.language_model.norm``) where the text decoder is not
+    a direct ``model.model`` child. Returns ``None`` when no such module is found
+    (the caller then errors only if a distillation loss is set).
+    """
+    try:
+        layers = _locate_decoder_layers(model)
+    except RuntimeError:
+        layers = None
+    if layers is not None:
+        for mod in model.modules():
+            if getattr(mod, "layers", None) is layers and isinstance(getattr(mod, "norm", None), nn.Module):
+                return mod.norm
+    # Fallbacks for layouts where the norm is not a sibling of the decoder layers.
+    inner = getattr(model, "model", None)
+    lang = getattr(inner, "language_model", None) if inner is not None else None
+    for candidate in (
+        getattr(lang, "norm", None),
+        getattr(inner, "norm", None) if inner is not None else None,
+        getattr(model, "norm", None),
+    ):
+        if isinstance(candidate, nn.Module):
+            return candidate
+    return None
+
+
+def _make_final_hidden_hook(model: nn.Module):
+    def hook(module, args, output):
+        if not getattr(model, "_dflash_active", False):
+            return
+        hidden = output[0] if isinstance(output, tuple) else output
+        hidden = hidden.detach()
+        if hidden.dim() == 3:
+            hidden = hidden.squeeze(0)
+        model._dflash_final_hidden = hidden
+
+    return hook
+
+
 def _gather_context_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
     """Assemble the full packed ``(total_nnz, L*H)`` context from captured hidden states.
 
@@ -159,6 +205,28 @@ def _gather_context_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
     return torch.cat(layer_hiddens, dim=-1)
 
 
+def _gather_final_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
+    """SP-gather the captured base final hidden ``(total_nnz, H)`` for KL/TV teachers.
+
+    Mirrors :func:`_gather_context_hidden` but for the single (post-final-norm)
+    tensor that the shared ``lm_head`` turns into the teacher next-token logits.
+    """
+    hidden = getattr(model, "_dflash_final_hidden", None)
+    if hidden is None:
+        raise RuntimeError(
+            "DFlash KL/TV loss requires the base final hidden state, but no final-norm "
+            "capture hook fired. This is an internal error in the DFlash patch setup."
+        )
+    sp_size = inputs.get("sp_size", 1)
+    sp_group = inputs.get("sp_group", None)
+    pad_size = inputs.get("pad_size", 0)
+    if sp_size > 1 and sp_group is not None:
+        from verl.utils.ulysses import gather_outputs_and_unpad
+
+        hidden = gather_outputs_and_unpad(hidden, gather_dim=0, unpad_dim=0, padding_size=pad_size, group=sp_group)
+    return hidden
+
+
 def _run_dflash_branch(model: nn.Module, output):
     cfg = model._dflash_cfg
     inputs = model._dflash_inputs
@@ -184,6 +252,17 @@ def _run_dflash_branch(model: nn.Module, output):
         weight = _full_detach(lm_weight).to(hidden.dtype).clone()
         return F.linear(hidden, weight)
 
+    # KL / TV distillation: form the teacher next-token distribution from the base
+    # final hidden state + the shared (detached) lm_head. ``clone()`` for the same
+    # FSDP2 reshard-free reason as ``logits_fn`` -- the chunked loss saves the
+    # weight for its backward recompute.
+    loss_type = getattr(cfg, "loss_type", "ce")
+    lm_head_weight = None
+    target_final_hidden = None
+    if loss_type in ("kl", "tv", "e2e_tv"):
+        lm_head_weight = _full_detach(lm_weight).clone()
+        target_final_hidden = _gather_final_hidden(model, inputs)
+
     loss, metrics = dflash_train_forward(
         draft_transformer=model.dflash_draft,
         input_ids=input_ids_flat,
@@ -201,6 +280,14 @@ def _run_dflash_branch(model: nn.Module, output):
         sp_size=inputs.get("sp_size", 1),
         sp_rank=inputs.get("sp_rank", 0),
         position_ids=inputs.get("position_ids", None),
+        loss_type=loss_type,
+        lm_head_weight=lm_head_weight,
+        target_final_hidden=target_final_hidden,
+        kl_direction=getattr(cfg, "kl_direction", "forward"),
+        loss_temperature=getattr(cfg, "loss_temperature", 1.0),
+        loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),
+        loss_backend=getattr(cfg, "loss_backend", "chunked"),
+        loss_chunk_size=getattr(cfg, "loss_chunk_size", 1024),
     )
     if loss is None:
         return None, {}
@@ -216,6 +303,7 @@ def _make_patched_forward(original_forward):
                 loss, metrics = _run_dflash_branch(self, output)
             finally:
                 self._dflash_captured = {}
+                self._dflash_final_hidden = None
             if loss is not None:
                 output.dflash_loss = loss
                 output.dflash_metrics = metrics
@@ -236,20 +324,50 @@ def _dflash_optimizer_param_groups(self):
     return [{"params": params, "lr": cfg.lr, "weight_decay": cfg.weight_decay}]
 
 
-def _iter_drafter_weights(self):
+def _drafter_weight_sources(self):
+    """Capture (pre-offload) detached refs to the drafter's source tensors.
+
+    The colocate weight sync streams the standalone drafter (base embed / lm_head
+    + draft body) lazily through :func:`_iter_drafter_weights`. That generator is
+    consumed *after* the engine offloads params to CPU, so gathering live params
+    then forces slow CPU all-gathers + host->device copies. Capturing detached
+    snapshots here (before the offload) keeps each shard's GPU storage pinned, so
+    the later ``full_tensor()`` gathers stay fast GPU all-gathers. Returns the
+    mapping consumed by ``iter_drafter_weights(sources=...)``.
+    """
+    out_embed = self.get_output_embeddings()
+    return {
+        "embed": self.get_input_embeddings().weight.detach(),
+        "lm_head": out_embed.weight.detach() if out_embed is not None else None,
+        "draft": {name: tensor.detach() for name, tensor in self.dflash_draft.state_dict().items()},
+    }
+
+
+def _iter_drafter_weights(self, sources=None):
     """Yield ``(prefixed_name, full_tensor)`` for the standalone vLLM DFlash drafter.
 
     Tensors are materialized on the GPU stream device because the colocate weight
-    transfer sends large weights over CUDA IPC, which rejects CPU tensors.
+    transfer sends large weights over CUDA IPC, which rejects CPU tensors. When
+    ``sources`` (from :func:`_drafter_weight_sources`, captured before the param
+    offload) is provided the gathers run against those pinned-GPU snapshots;
+    otherwise the live params are read (identical to the pre-optimization path).
     """
     prefix = self._dflash_cfg.drafter_weight_prefix
     device = getattr(self, "_dflash_device", None) or _stream_device()
-    embed_w = _full_detach_on_device(self.get_input_embeddings().weight, device)
-    out_embed = self.get_output_embeddings()
-    lm_w = _full_detach_on_device(out_embed.weight, device) if out_embed is not None else embed_w
+    if sources is None:
+        out_embed = self.get_output_embeddings()
+        embed_src = self.get_input_embeddings().weight
+        lm_src = out_embed.weight if out_embed is not None else None
+        draft_items = self.dflash_draft.state_dict().items()
+    else:
+        embed_src = sources["embed"]
+        lm_src = sources["lm_head"]
+        draft_items = sources["draft"].items()
+    embed_w = _full_detach_on_device(embed_src, device)
+    lm_w = _full_detach_on_device(lm_src, device) if lm_src is not None else embed_w
     yield prefix + "embed_tokens.weight", embed_w
     yield prefix + "lm_head.weight", lm_w
-    for name, tensor in self.dflash_draft.state_dict().items():
+    for name, tensor in draft_items:
         yield prefix + name, _full_detach_on_device(tensor, device)
 
 
@@ -327,9 +445,23 @@ def apply_dflash_monkey_patch(
 
     # Capture hooks on the selected base layers (output[layer_id] -> context).
     model._dflash_captured = {}
+    model._dflash_final_hidden = None
     model._dflash_hook_handles = [
         base_layers[lid].register_forward_hook(_make_capture_hook(model, lid)) for lid in target_layer_ids
     ]
+
+    # KL / TV distillation needs the base final pre-logit hidden (the teacher
+    # next-token distribution); capture it from the model's final norm. The hook
+    # no-ops unless DFlash is active, so it is harmless for the CE path too.
+    if getattr(dflash_config, "loss_type", "ce") in ("kl", "tv", "e2e_tv"):
+        final_norm = _locate_final_norm(model)
+        if final_norm is None:
+            raise RuntimeError(
+                "DFlash dflash.loss_type='kl'/'tv'/'e2e_tv' needs the base model's final norm to build "
+                "the teacher distribution, but it could not be located. Use loss_type='ce' or expose "
+                "a `.model.norm` / `.norm` module."
+            )
+        model._dflash_hook_handles.append(final_norm.register_forward_hook(_make_final_hidden_hook(model)))
 
     # Make sure the draft decoder layer class is recognized by FSDP wrap policy
     # (relevant when the engine shards via _no_split_modules).
@@ -362,6 +494,7 @@ def apply_dflash_monkey_patch(
     # Generic helper hooks consumed by the engine.
     model.dflash_optimizer_param_groups = MethodType(_dflash_optimizer_param_groups, model)
     model.iter_drafter_weights = MethodType(_iter_drafter_weights, model)
+    model.drafter_weight_sources = MethodType(_drafter_weight_sources, model)
     model.save_dflash_checkpoint = MethodType(_save_dflash_checkpoint, model)
 
     # Patch the forward to add the gradient-isolated DFlash branch.

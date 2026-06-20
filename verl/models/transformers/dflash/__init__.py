@@ -20,6 +20,13 @@ from .builder import (
     export_dflash_checkpoint,
     get_num_speculative_tokens,
 )
+from ..draft_loss import (
+    DRAFT_LOSS_TYPES,
+    ce_loss,
+    compute_token_loss,
+    kl_loss,
+    tv_loss,
+)
 from .dflash_model import DFlashDraftModel, DFlashDraftTransformer
 from .monkey_patch import apply_dflash_monkey_patch
 from .online import build_rmpad_loss_mask, dflash_train_forward
@@ -34,4 +41,9 @@ __all__ = [
     "get_num_speculative_tokens",
     "build_rmpad_loss_mask",
     "dflash_train_forward",
+    "DRAFT_LOSS_TYPES",
+    "compute_token_loss",
+    "ce_loss",
+    "kl_loss",
+    "tv_loss",
 ]

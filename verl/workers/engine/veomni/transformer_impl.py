@@ -760,6 +760,25 @@ class VeOmniEngine(FSDPEngine):
         params = self.module.state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
+        # Auxiliary submodules (e.g. the DFlash draft) must not be streamed to the
+        # base rollout model; they are emitted separately via iter_drafter_weights.
+        aux_prefixes = tuple(getattr(self.module, "_aux_module_prefixes", ()))
+        # Stream the drafter whenever the draft is present (trained or frozen), so the
+        # colocate rollout drafter (load_format="dummy") receives real weights.
+        emit_drafter = self._dflash_present and hasattr(self.module, "iter_drafter_weights")
+
+        # Capture the drafter source refs (detached snapshots of embed/lm_head/draft
+        # body) BEFORE offloading. Like the base `state_dict()` snapshot above, these
+        # detached refs stay pinned to their GPU storage across the CPU offload, so
+        # the lazy full-tensor gathers in the generator run as fast GPU all-gathers.
+        # Capturing them lazily (post-offload) would instead force slow CPU
+        # all-gathers + host->device copies (observed ~11s for a 4B drafter).
+        drafter_sources = (
+            self.module.drafter_weight_sources()
+            if emit_drafter and hasattr(self.module, "drafter_weight_sources")
+            else None
+        )
+
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
 
@@ -767,13 +786,6 @@ class VeOmniEngine(FSDPEngine):
         ps = parallel_state.get_parallel_state()
         model_type = getattr(self.module.config, "model_type", "default")
         process_func = MOE_PARAM_HANDERS.get(model_type, lambda n, t: iter([(n, t)]))
-
-        # Auxiliary submodules (e.g. the DFlash draft) must not be streamed to the
-        # base rollout model; they are emitted separately via iter_drafter_weights.
-        aux_prefixes = tuple(getattr(self.module, "_aux_module_prefixes", ()))
-        # Stream the drafter whenever the draft is present (trained or frozen), so the
-        # colocate rollout drafter (load_format="dummy") receives real weights.
-        emit_drafter = self._dflash_present and hasattr(self.module, "iter_drafter_weights")
 
         def param_generator():
             for name, param in params.items():
@@ -803,8 +815,9 @@ class VeOmniEngine(FSDPEngine):
             if emit_drafter:
                 # Emit the standalone DFlash drafter weights (base embed/lm_head +
                 # trained draft body), prefixed so the colocate worker routes them
-                # only to the independent vLLM DFlash drafter.
-                yield from self.module.iter_drafter_weights()
+                # only to the independent vLLM DFlash drafter. Sources were captured
+                # pre-offload so these gathers stay on GPU.
+                yield from self.module.iter_drafter_weights(sources=drafter_sources)
 
         # TODO: support VeOmni LoRA
         return param_generator(), None
