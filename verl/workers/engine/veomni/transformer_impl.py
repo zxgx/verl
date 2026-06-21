@@ -60,6 +60,91 @@ from .utils import (
 logger = logging.getLogger(__file__)
 
 
+def _split_draft_params_by_extra_parallel(
+    params: Sequence[torch.nn.Parameter],
+    *,
+    extra_parallel_names: Sequence[str],
+) -> tuple[dict[str, list[torch.nn.Parameter]], list[torch.nn.Parameter]]:
+    """Classify draft parameters by ExtraParallel (e.g. EP) FSDP mesh.
+
+    Matches the routing in ``veomni.optim.optimizer.build_extra_parallel_fsdp2_optimizer``
+    so DFlash tensors land on the same underlying AdamW as the base model.
+    """
+    per_ep: dict[str, list[torch.nn.Parameter]] = {name: [] for name in extra_parallel_names}
+    non_ep: list[torch.nn.Parameter] = []
+    for p in params:
+        if not p.requires_grad:
+            continue
+        placed = False
+        if isinstance(p, DTensor):
+            mesh = getattr(p, "device_mesh", None)
+            mesh_names = getattr(mesh, "mesh_dim_names", []) if mesh is not None else []
+            for para in extra_parallel_names:
+                if f"{para}_fsdp" in mesh_names:
+                    per_ep[para].append(p)
+                    placed = True
+                    break
+        if not placed:
+            non_ep.append(p)
+    return per_ep, non_ep
+
+
+def _register_dflash_param_groups_multi_optimizer(
+    module: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    dflash_groups: Sequence[dict[str, Any]],
+) -> None:
+    """Add DFlash param groups to each sub-optimizer inside VeOmni ``MultiOptimizer``.
+
+    ``MultiOptimizer`` does not initialize ``torch.optim.Optimizer`` state (no
+    ``defaults``), so ``add_param_group`` must not be called on the wrapper.
+    Also extend ``module._extra_parallel_param_groups`` so EP-aware grad
+    clipping includes draft parameters.
+    """
+    ps = parallel_state.get_parallel_state()
+    optimizers_dict = getattr(optimizer, "optimizers_dict", None)
+    if optimizers_dict is None:
+        raise RuntimeError("Expected MultiOptimizer with optimizers_dict; got optimizer without optimizers_dict.")
+
+    ep_groups = getattr(module, "_extra_parallel_param_groups", None)
+    if ep_groups is None:
+        raise RuntimeError(
+            "DFlash + MultiOptimizer requires model._extra_parallel_param_groups "
+            "(set by VeOmni ExtraParallel+FSDP2 optimizer build). "
+            "If you hit this on a custom optimizer path, report the configuration."
+        )
+
+    for group in dflash_groups:
+        group_opts = {k: v for k, v in group.items() if k != "params"}
+        per_ep, non_ep = _split_draft_params_by_extra_parallel(
+            group["params"],
+            extra_parallel_names=ps.extra_parallel_names,
+        )
+        for para in ps.extra_parallel_names:
+            plist = per_ep.get(para) or []
+            if not plist:
+                continue
+            sub = optimizers_dict.get(para)
+            if sub is None:
+                raise RuntimeError(
+                    f"DFlash training: draft has {para}-sharded parameters but the VeOmni "
+                    f"MultiOptimizer has no sub-optimizer key {para!r}. "
+                    "Unsupported optimizer / parallelism combination for DFlash."
+                )
+            sub.add_param_group({"params": plist, **group_opts})
+            ep_groups[para].extend(plist)
+
+        if non_ep:
+            sub = optimizers_dict.get("non_extra_parallel")
+            if sub is None:
+                raise RuntimeError(
+                    "DFlash training: draft has non-ExtraParallel parameters but the VeOmni "
+                    "MultiOptimizer has no 'non_extra_parallel' sub-optimizer."
+                )
+            sub.add_param_group({"params": non_ep, **group_opts})
+            ep_groups["non_extra_parallel"].extend(non_ep)
+
+
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
 
@@ -343,8 +428,12 @@ class VeOmniEngine(FSDPEngine):
             require_warmstart=not train,
         )
         if train:
-            for group in module.dflash_optimizer_param_groups():
-                optimizer.add_param_group(group)
+            dflash_groups = list(module.dflash_optimizer_param_groups())
+            if getattr(optimizer, "_is_multi_optimizer", False):
+                _register_dflash_param_groups_multi_optimizer(module, optimizer, dflash_groups)
+            else:
+                for group in dflash_groups:
+                    optimizer.add_param_group(group)
         else:
             module.dflash_draft.requires_grad_(False)
         log_gpu_memory_usage("After build DFlash draft", logger=logger)
