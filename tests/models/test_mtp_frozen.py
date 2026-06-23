@@ -192,3 +192,79 @@ def test_save_mtp_checkpoint_writes_prefixed_safetensors(tmp_path):
     base.save_mtp_checkpoint(str(out))
     saved = load_file(str(out / "mtp.safetensors"))
     assert saved and all(k.startswith(MTP_WEIGHT_PREFIX) for k in saved)
+
+
+def test_hf_export_rekeys_mtp_head_to_native_block(tmp_path):
+    """When exporting an HF checkpoint, the runtime ``mtp_module.*`` head is
+    re-keyed back to the native ``mtp.*`` block (matching the input layout) and
+    cast to the base dtype, while any other aux submodule (e.g. a DFlash draft)
+    is dropped from the base checkpoint."""
+    from verl.utils.checkpoint.fsdp_checkpoint_manager import remap_aux_module_state_dict_for_hf
+
+    hf = _text_config()
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    base = _StubBase()
+    _patch(base, MtpConfig(enable=True, enable_train=True), hf, str(ckpt), require_warmstart=False)
+
+    # The patch must declare the mtp_module. -> mtp. HF rename.
+    assert base._hf_aux_rename_prefixes.get("mtp_module.") == MTP_WEIGHT_PREFIX
+    assert "mtp_module." in base._aux_module_prefixes
+
+    # A representative full state dict: base weights (bf16) + the runtime head
+    # (fp32) + a co-located standalone drafter that must NOT leak into the base.
+    state_dict = {
+        "model.layers.0.weight": torch.zeros(HIDDEN_SIZE, HIDDEN_SIZE, dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros(VOCAB_SIZE, HIDDEN_SIZE, dtype=torch.bfloat16),
+    }
+    for name, tensor in base.mtp_module.state_dict().items():
+        state_dict[f"mtp_module.{name}"] = tensor.to(torch.float32)
+    state_dict["dflash_draft.layers.0.weight"] = torch.zeros(HIDDEN_SIZE, HIDDEN_SIZE)
+    # Simulate a model that also carries a DFlash draft prefix in its aux set.
+    base._aux_module_prefixes = tuple(base._aux_module_prefixes) + ("dflash_draft.",)
+
+    out = remap_aux_module_state_dict_for_hf(state_dict, base)
+
+    # Native mtp.* keys reproduced exactly from the runtime head names...
+    expected_mtp = {f"{MTP_WEIGHT_PREFIX}{k}" for k in base.mtp_module.state_dict()}
+    assert expected_mtp <= set(out)
+    # ...with no runtime/standalone aux names leaking into the base checkpoint.
+    assert not any(k.startswith(("mtp_module.", "dflash_draft.")) for k in out)
+    # Renamed head adopts the base weights' dtype (dtype-uniform export).
+    assert out[f"{MTP_WEIGHT_PREFIX}fc.weight"].dtype == torch.bfloat16
+    # Base weights pass through untouched.
+    assert "model.layers.0.weight" in out and "lm_head.weight" in out
+
+
+def test_model_merger_reconciles_drafter_state_dict(tmp_path):
+    """`verl.model_merger` re-keys an MTP head (mtp_module.* -> mtp.*) into the
+    base model and drops/surfaces a DFlash draft, so merging a VeOmni drafter
+    checkpoint yields the input checkpoint layout."""
+    import types
+
+    from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    local_dir = tmp_path / "ckpt"
+    target_dir = tmp_path / "merged"
+    (local_dir / "dflash").mkdir(parents=True)
+    (local_dir / "dflash" / "model.safetensors").write_bytes(b"")
+    merger.config = types.SimpleNamespace(local_dir=str(local_dir), target_dir=str(target_dir))
+
+    state_dict = {
+        "model.layers.0.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros(8, 4, dtype=torch.bfloat16),
+        "mtp_module.fc.weight": torch.zeros(4, 8, dtype=torch.float32),
+        "mtp_module.norm.weight": torch.zeros(4, dtype=torch.float32),
+        "dflash_draft.layers.0.mlp.up_proj.weight": torch.zeros(4, 4),
+    }
+    out = merger._reconcile_drafter_state_dict(state_dict)
+
+    assert {"mtp.fc.weight", "mtp.norm.weight"} <= set(out)
+    assert not any(k.startswith(("mtp_module.", "dflash_draft.")) for k in out)
+    assert out["mtp.fc.weight"].dtype == torch.bfloat16  # cast to base dtype
+    # Standalone DFlash drafter surfaced next to the merged base model.
+    assert (target_dir / "dflash" / "model.safetensors").exists()
+    # Ordinary (non-drafter) checkpoints are returned unchanged.
+    plain = {"model.embed_tokens.weight": torch.zeros(2, 2)}
+    assert merger._reconcile_drafter_state_dict(plain) is plain

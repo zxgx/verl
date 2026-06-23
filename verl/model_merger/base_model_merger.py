@@ -28,6 +28,19 @@ from verl.utils.transformers_compat import drop_tied_target_keys, get_auto_model
 
 AutoModelForVision2Seq = get_auto_model_for_vision2seq()
 
+# Runtime submodule prefixes that patched speculative-drafter models add to the
+# base state dict (see verl/models/transformers/{mtp,dflash}/monkey_patch.py).
+# When merging such a checkpoint we reconcile them with the *input* layout:
+#   - the native Qwen3.5 MTP head is re-keyed ``mtp_module.* -> mtp.*`` and kept
+#     in the base safetensors (the head is embedded in the base checkpoint, as in
+#     the pretrained Qwen3.5 model);
+#   - the standalone DFlash draft is dropped from the base model -- the trainer
+#     already exported it as a self-contained HF model under ``<ckpt>/dflash``
+#     (matching the input ``*-DFlash`` directory), which the merger surfaces.
+_MTP_RUNTIME_PREFIX = "mtp_module."
+_MTP_NATIVE_PREFIX = "mtp."
+_DFLASH_RUNTIME_PREFIX = "dflash_draft."
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="verl model merger")
@@ -387,7 +400,69 @@ class BaseModelMerger(ABC):
 
         return lora_path
 
+    def _reconcile_drafter_state_dict(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Reconcile speculative-drafter weights with the input checkpoint layout.
+
+        VeOmni/FSDP checkpoints that co-train a drafter store its parameters under
+        the runtime submodule prefix (``mtp_module.*`` / ``dflash_draft.*``). This
+        re-keys the native MTP head to ``mtp.*`` (so the merged model embeds it
+        exactly like the pretrained Qwen3.5 checkpoint) and drops the standalone
+        DFlash draft from the base model (it is exported separately, mirroring the
+        input ``*-DFlash`` directory). No-op for ordinary (non-drafter) checkpoints.
+        """
+        has_mtp = any(k.startswith(_MTP_RUNTIME_PREFIX) for k in state_dict)
+        has_dflash = any(k.startswith(_DFLASH_RUNTIME_PREFIX) for k in state_dict)
+        if not (has_mtp or has_dflash):
+            return state_dict
+
+        from types import SimpleNamespace
+
+        from verl.utils.checkpoint.fsdp_checkpoint_manager import remap_aux_module_state_dict_for_hf
+
+        if has_mtp:
+            n = sum(1 for k in state_dict if k.startswith(_MTP_RUNTIME_PREFIX))
+            print(
+                f"[model_merger] MTP head detected: re-keying {n} '{_MTP_RUNTIME_PREFIX}*' tensors to "
+                f"'{_MTP_NATIVE_PREFIX}*' and embedding them in the base model (input checkpoint layout)."
+            )
+        if has_dflash:
+            self._surface_dflash_drafter_dir()
+
+        shim = SimpleNamespace(
+            _aux_module_prefixes=(_MTP_RUNTIME_PREFIX, _DFLASH_RUNTIME_PREFIX),
+            _hf_aux_rename_prefixes={_MTP_RUNTIME_PREFIX: _MTP_NATIVE_PREFIX},
+        )
+        return remap_aux_module_state_dict_for_hf(state_dict, shim)
+
+    def _surface_dflash_drafter_dir(self):
+        """Copy the trainer-exported standalone DFlash drafter next to the merged model.
+
+        The VeOmni engine writes a self-contained, HF/vLLM-loadable DFlash drafter
+        to ``<local_dir>/dflash`` at save time (already in the input ``*-DFlash``
+        layout). We copy it into ``<target_dir>/dflash`` so the merged output is
+        self-contained; if it is absent we warn rather than fail.
+        """
+        import shutil
+
+        if not self.config.local_dir:
+            return
+        src = os.path.join(self.config.local_dir, "dflash")
+        if not os.path.isdir(src):
+            warnings.warn(
+                f"DFlash draft weights found in the checkpoint but no standalone drafter directory was "
+                f"exported at {src!r}; the merged base model is clean (DFlash weights dropped), but the "
+                "drafter could not be surfaced. Re-run training with mtp/dflash checkpoint saving to "
+                "produce it, or load the drafter from the original checkpoint's 'dflash/' directory.",
+                stacklevel=2,
+            )
+            return
+        dst = os.path.join(self.config.target_dir, "dflash")
+        print(f"[model_merger] Copying standalone DFlash drafter {src} -> {dst} (input *-DFlash layout).")
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+
     def save_hf_model_and_tokenizer(self, state_dict: dict[str, torch.Tensor]):
+        state_dict = self._reconcile_drafter_state_dict(state_dict)
+
         auto_model_class = self.get_transformers_auto_model_class()
         with init_empty_weights():
             model = auto_model_class.from_config(

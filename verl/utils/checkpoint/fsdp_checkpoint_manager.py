@@ -54,6 +54,54 @@ class FSDPConfig:
     world_size: int
 
 
+def remap_aux_module_state_dict_for_hf(state_dict: dict, model) -> dict:
+    """Reconcile auxiliary-submodule weights with the base HF checkpoint layout.
+
+    A patched model may attach trainable side modules whose runtime parameter
+    names do not belong in the base HF checkpoint (e.g. the MTP head lives under
+    ``mtp_module.*`` at train time but the native Qwen3.5 checkpoint stores it as
+    ``mtp.*``; the DFlash draft lives under ``dflash_draft.*`` and is exported to
+    its own directory). Such keys must not leak into the base ``huggingface/``
+    safetensors under their runtime names.
+
+    For every prefix in ``model._aux_module_prefixes`` this:
+      * re-keys the weights to ``model._hf_aux_rename_prefixes[prefix]`` (and casts
+        them to the base weights' dtype) when a rename is declared, so they land
+        in the base checkpoint exactly as the original pretrained model stored
+        them (``mtp_module.* -> mtp.*``); or
+      * drops them otherwise (the submodule is exported separately).
+
+    Returns the (possibly new) state dict; non-aux keys are passed through
+    untouched. A no-op when the model declares no aux prefixes.
+    """
+    aux_prefixes = tuple(getattr(model, "_aux_module_prefixes", ()) or ())
+    if not aux_prefixes:
+        return state_dict
+
+    rename = dict(getattr(model, "_hf_aux_rename_prefixes", {}) or {})
+    # Keep renamed aux tensors in the same dtype as the base weights so the
+    # exported safetensors is dtype-uniform like the input checkpoint.
+    ref_dtype = None
+    for key, value in state_dict.items():
+        if not key.startswith(aux_prefixes) and torch.is_floating_point(value):
+            ref_dtype = value.dtype
+            break
+
+    remapped = {}
+    for key, value in state_dict.items():
+        matched = next((p for p in aux_prefixes if key.startswith(p)), None)
+        if matched is None:
+            remapped[key] = value
+            continue
+        new_prefix = rename.get(matched)
+        if new_prefix is None:
+            continue  # drop: this submodule is exported to its own directory
+        if ref_dtype is not None and torch.is_floating_point(value):
+            value = value.to(ref_dtype)
+        remapped[new_prefix + key[len(matched) :]] = value
+    return remapped
+
+
 class FSDPCheckpointManager(BaseCheckpointManager):
     """
     Manage FSDP checkpointing in SPMD training.
@@ -375,6 +423,12 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                             f"Warning: {self.__class__.__name__}.save_checkpoint: Generation config file not found "
                             f"in, using a generation config created from the model config when saving hf_model."
                         )
+
+                # Reconcile auxiliary submodules (e.g. MTP head / DFlash draft)
+                # with the base layout: re-key the native ones (mtp_module.* ->
+                # mtp.*) so the export matches the input checkpoint, and drop the
+                # standalone ones that are saved to their own directory.
+                state_dict = remap_aux_module_state_dict_for_hf(state_dict, unwrap_model)
 
                 drop_tied_target_keys(state_dict, save_model, model_config)
 

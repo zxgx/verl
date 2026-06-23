@@ -251,6 +251,13 @@ def apply_mtp_monkey_patch(
     existing = tuple(getattr(model, "_aux_module_prefixes", ()) or ())
     if "mtp_module." not in existing:
         model._aux_module_prefixes = existing + ("mtp_module.",)
+    # When an HF checkpoint is exported, re-key the head back to the native
+    # ``mtp.*`` block so the saved model matches the input checkpoint layout
+    # (the head is embedded in the base safetensors, like Qwen3.5-4B), rather
+    # than leaking under its runtime ``mtp_module.*`` name.
+    rename = dict(getattr(model, "_hf_aux_rename_prefixes", {}) or {})
+    rename["mtp_module."] = MTP_WEIGHT_PREFIX
+    model._hf_aux_rename_prefixes = rename
 
     model.mtp_optimizer_param_groups = MethodType(_mtp_optimizer_param_groups, model)
     model.iter_mtp_weights = MethodType(_iter_mtp_weights, model)
