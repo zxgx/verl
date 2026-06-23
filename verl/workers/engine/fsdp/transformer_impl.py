@@ -1312,6 +1312,24 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 loss = loss + dflash_loss
                 metrics.update(dflash_metrics)
 
+            # Optional auxiliary loss (native MTP speculative head). Mirrors the
+            # DFlash branch above; the two are mutually exclusive in practice.
+            mtp_out = self._maybe_compute_mtp_loss(
+                raw_output=raw_output,
+                model_output=model_output,
+                output_args=output_args,
+                micro_batch=micro_batch,
+                forward_only=forward_only,
+            )
+            if mtp_out is not None:
+                mtp_loss, mtp_metrics = mtp_out
+                from verl.utils.metric import AggregationType, Metric
+
+                metrics["actor/rl_loss"] = Metric(value=loss.detach().item(), aggregation=AggregationType.SUM)
+                metrics["actor/mtp_loss"] = Metric(value=mtp_loss.detach().item(), aggregation=AggregationType.SUM)
+                loss = loss + mtp_loss
+                metrics.update(mtp_metrics)
+
             output = {
                 "model_output": model_output,
                 "loss": loss.detach().item(),
@@ -1322,6 +1340,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
     def _maybe_compute_dflash_loss(self, **kwargs):
         """Hook for an auxiliary speculative-decoding loss. Default: disabled."""
+        return None
+
+    def _maybe_compute_mtp_loss(self, **kwargs):
+        """Hook for the auxiliary MTP speculative-head loss. Default: disabled."""
         return None
 
 

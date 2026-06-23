@@ -160,34 +160,109 @@ class DFlashConfig(BaseConfig):
 @dataclass
 class MtpConfig(BaseConfig):
     """
-    Configuration for MTP model.
+    Configuration for the MTP (Multi-Token Prediction) speculative-decoding head.
 
-    enable: Enable loading and saving of MTP parameters, but do not use them
+    MTP trains the native multi-token-prediction module that ships inside many
+    modern checkpoints (e.g. the ``mtp.*`` weights of the Qwen3.5 family or the
+    ``num_nextn_predict_layers`` blocks of DeepSeek-V3). Two backends consume this
+    config:
 
-    enable_train: Whether to enable using MTP parameters during training
-    enable_rollout: Whether to enable using MTP parameters during rollout
+    * **Megatron** (``examples/mtp_trainer``): the MTP block is built by
+      Megatron-Core / mbridge and its loss is injected inside the patched
+      ``GPTModel._postprocess`` (see ``verl/models/mcore/mtp_patch.py``). This path
+      uses ``detach_encoder`` / ``mtp_loss_scaling_factor``.
+    * **VeOmni / FSDP** (``examples/rl_spec``): the MTP module is attached as a
+      gradient-isolated submodule via a model monkey-patch
+      (``verl/models/transformers/mtp``), mirroring the DFlash draft. It consumes
+      the *detached* base post-final-norm hidden states + the (shifted) base
+      embedding under ``no_grad`` and projects logits with the *detached* shared
+      ``lm_head``, so its gradients never reach the base policy. It is optimized by
+      a dedicated parameter group and its ``mtp.*`` weights are streamed to the
+      vLLM MTP drafter on every weight sync. This path reuses the DFlash
+      hyper-parameters below (``loss_type`` / ``lr`` / ``weight_decay`` / ...).
 
-    Training parameters:
-        detach_encoder: Whether to detach encoder parameters during MTP training
-        mtp_loss_scaling_factor: Loss scaling factor during MTP training
+    Three-way enable flags (mirror :class:`DFlashConfig`):
+        enable: master switch (load/save the MTP module).
+        enable_train: compute the MTP loss and update the module during training.
+        enable_rollout: enable MTP speculative decoding in the rollout engine.
+
+    Megatron-only training parameters:
+        detach_encoder: detach encoder params during MTP training (Megatron path).
+        mtp_loss_scaling_factor: MTP loss scaling factor (Megatron path).
+
+    Draft/warm-start (VeOmni path):
+        draft_model_path: optional directory of MTP weights to warm-start from. When
+            ``None`` the module is warm-started from the base checkpoint's native
+            ``mtp.*`` weights (they share the base model directory) and otherwise
+            randomly initialized.
+
+    Draft-supervision loss (shared with DFlash, see
+    ``verl/models/transformers/draft_loss.py``):
+        loss_type: ``"ce"`` (hard-label cross-entropy against the realized next
+            token, the classic MTP objective), ``"kl"`` / ``"tv"`` (distill the base
+            policy's next-token distribution so the head tracks the target during
+            RL drift; TV is the exact per-token acceptance objective) or
+            ``"e2e_tv"`` (end-to-end multi-step TV that composes the per-depth TV
+            distances into the acceptance-length objective; only meaningful when
+            ``num_speculative_tokens > 1`` so more than one token is drafted).
+        kl_direction: ``"forward"`` / ``"reverse"`` for ``loss_type="kl"``.
+        loss_temperature / loss_teacher_temperature: student / teacher softmax
+            temperatures for the distillation losses.
+        loss_backend: ``"chunked"`` (default) / ``"torch"`` / ``"triton"``.
+        loss_chunk_size: vocab-streaming chunk size.
+        loss_decay_gamma: exponential per-depth loss decay across the unrolled MTP
+            speculative steps -- depth ``d`` is weighted by ``exp(-d / gamma)``
+            (``None`` disables / uniform); only relevant when
+            ``num_speculative_tokens > 1``.
+        loss_coef: scaling factor applied to the MTP loss before backward.
+        max_grad_norm: gradient clip for the MTP parameter group.
+
+    Optimization (VeOmni path):
+        lr: learning rate for the dedicated MTP parameter group.
+        weight_decay: weight decay for the MTP parameter group.
 
     vLLM rollout parameters:
         method: "mtp"
-        num-speculative-tokens: 1
+        num_speculative_tokens: number of draft tokens (defaults to 1). For the
+            VeOmni training path this also sets the number of speculative depths
+            the MTP head is unrolled / supervised over (the single native MTP
+            layer is chained autoregressively, mirroring the vLLM drafter loop), so
+            training matches the rollout draft length. The SGLang
+            ``speculative_num_steps`` knob is the equivalent draft length for the
+            SGLang rollout and should be kept consistent.
 
     SGLang rollout parameters:
-        speculative-algorithm: EAGLE
-        speculative-num-steps: 3
-        speculative-eagle-topk: 1
-        speculative-num-draft-tokens: 4
+        speculative_algorithm: EAGLE / NEXTN
+        speculative_num_steps: 3
+        speculative_eagle_topk: 1
+        speculative_num_draft_tokens: 4
     """
 
     enable: bool = False
     enable_train: bool = False
     enable_rollout: bool = False
 
+    # Megatron-only training knobs.
     detach_encoder: bool = False
     mtp_loss_scaling_factor: float = 0.1
+
+    # VeOmni / FSDP warm-start.
+    draft_model_path: Optional[str] = None
+
+    # Draft-supervision loss (unified with DFlash).
+    loss_type: str = "ce"
+    kl_direction: str = "forward"
+    loss_temperature: float = 1.0
+    loss_teacher_temperature: float = 1.0
+    loss_backend: str = "chunked"
+    loss_chunk_size: int = 1024
+    loss_decay_gamma: Optional[float] = None
+    loss_coef: float = 1.0
+    max_grad_norm: float = 1.0
+
+    # Optimization for the dedicated MTP parameter group (VeOmni / FSDP path).
+    lr: float = 6e-4
+    weight_decay: float = 0.0
 
     speculative_algorithm: str = "EAGLE"
     speculative_num_steps: int = 3
@@ -196,6 +271,16 @@ class MtpConfig(BaseConfig):
 
     method: str = "mtp"
     num_speculative_tokens: int = 1
+
+    def __post_init__(self):
+        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv"):
+            raise ValueError(f"mtp.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
+        if self.kl_direction not in ("forward", "reverse"):
+            raise ValueError(f"mtp.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
+        if self.loss_backend not in ("chunked", "torch", "triton"):
+            raise ValueError(
+                f"mtp.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"
+            )
 
 
 @dataclass

@@ -76,7 +76,7 @@ tiled_mlp:
   # number of shards to split the input. Higher values reduce peak memory but may slightly impact performance.
   num_shards: 4
 
-# MTP
+# MTP (Multi-Token Prediction) speculative head
 mtp:
 
   _target_: verl.workers.config.MtpConfig
@@ -85,8 +85,37 @@ mtp:
   enable_train: False
   enable_rollout: False
 
+  # Megatron-only training knobs (examples/mtp_trainer).
   detach_encoder: False
   mtp_loss_scaling_factor: 0.1
+
+  # VeOmni / FSDP warm-start: directory of mtp.* weights. When null the head is
+  # warm-started from the base checkpoint's native mtp.* block.
+  draft_model_path: null
+
+  # Draft-supervision objective (unified with DFlash): "ce" (hard-label cross
+  # entropy, default), "kl", "tv" (distill the base next-token distribution) or
+  # "e2e_tv" (end-to-end multi-step TV, only meaningful for multi-layer MTP).
+  loss_type: ce
+  # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
+  kl_direction: forward
+  # Student / teacher softmax temperatures for the kl / tv distillation losses.
+  loss_temperature: 1.0
+  loss_teacher_temperature: 1.0
+  # Loss backend: "chunked" (memory-efficient autograd, default), "torch", "triton".
+  loss_backend: chunked
+  # Vocab-streaming token chunk size for the chunked / triton backends.
+  loss_chunk_size: 1024
+  # Exponential per-step loss decay across MTP layers (null disables).
+  loss_decay_gamma: null
+  # Scaling factor applied to the MTP loss before backward (VeOmni / FSDP path).
+  loss_coef: 1.0
+  # Gradient clip for the MTP parameter group.
+  max_grad_norm: 1.0
+
+  # Learning rate / weight decay for the dedicated MTP parameter group.
+  lr: 6e-4
+  weight_decay: 0.0
 
   speculative_algorithm: EAGLE
   speculative_num_steps: 3

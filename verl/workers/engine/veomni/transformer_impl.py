@@ -43,6 +43,7 @@ from verl.utils.ulysses import (
 )
 from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
 from verl.models.transformers.dflash import apply_dflash_monkey_patch, build_rmpad_loss_mask
+from verl.models.transformers.mtp import apply_mtp_monkey_patch
 from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
 
 from ..base import BaseEngineCtx, EngineRegistry
@@ -294,6 +295,37 @@ class VeOmniEngine(FSDPEngine):
                 self.ulysses_sequence_parallel_size,
             )
 
+        # MTP native speculative head (optional, gradient-isolated add-on). Mirrors
+        # the DFlash wiring; all head logic lives in verl/models/transformers/mtp.
+        self.mtp_config = getattr(self.model_config, "mtp", None)
+        self._mtp_train_enabled = (
+            self.mtp_config is not None
+            and self.mtp_config.enable
+            and self.mtp_config.enable_train
+            and not self.engine_config.forward_only
+        )
+        self._mtp_present = (
+            self.mtp_config is not None
+            and self.mtp_config.enable
+            and (self.mtp_config.enable_train or self.mtp_config.enable_rollout)
+            and not self.engine_config.forward_only
+        )
+        self._mtp_num_micro_batches = 1
+        if self._dflash_present and self._mtp_present:
+            raise RuntimeError(
+                "DFlash and MTP speculative heads cannot be enabled together on the VeOmni engine; "
+                "enable exactly one of model.dflash / model.mtp."
+            )
+        if self._mtp_train_enabled and not self.use_remove_padding:
+            raise RuntimeError("MTP RL training requires model.use_remove_padding=True.")
+        if self._mtp_present:
+            logger.info(
+                "VeOmniEngine: MTP head %s (loss_type=%s, ulysses_parallel_size=%d).",
+                "training enabled" if self._mtp_train_enabled else "frozen (rollout-only, not trained)",
+                self.mtp_config.loss_type,
+                self.ulysses_sequence_parallel_size,
+            )
+
     def initialize(self):
         """
         Build the model, optimizer, and learning rate scheduler under VeOmni.
@@ -438,6 +470,49 @@ class VeOmniEngine(FSDPEngine):
             module.dflash_draft.requires_grad_(False)
         log_gpu_memory_usage("After build DFlash draft", logger=logger)
 
+    def _mtp_shard_fn(self, transformer):
+        """FSDP2-shard the MTP head (mirrors ``_dflash_shard_fn``)."""
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+
+        ps = parallel_state.get_parallel_state()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+            "mp_policy": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=True,
+            ),
+        }
+        transformer = transformer.float()
+        for layer in transformer.layers:
+            fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _build_mtp(self, module, optimizer, train: bool = True):
+        """Apply the MTP model patch and (when training) register its optimizer group."""
+        apply_mtp_monkey_patch(
+            module,
+            self.mtp_config,
+            self.model_config.hf_config,
+            self.model_config.local_path,
+            device=get_device_id(),
+            param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
+            shard_fn=self._mtp_shard_fn,
+            require_warmstart=not train,
+        )
+        if train:
+            mtp_groups = list(module.mtp_optimizer_param_groups())
+            if getattr(optimizer, "_is_multi_optimizer", False):
+                _register_dflash_param_groups_multi_optimizer(module, optimizer, mtp_groups)
+            else:
+                for group in mtp_groups:
+                    optimizer.add_param_group(group)
+        else:
+            module.mtp_module.requires_grad_(False)
+        log_gpu_memory_usage("After build MTP head", logger=logger)
+
     def _get_model_config_path(self):
         """Return the config path (or PretrainedConfig) for build_foundation_model.
 
@@ -498,6 +573,8 @@ class VeOmniEngine(FSDPEngine):
             # optimizer group so it can still be synced to the rollout drafter.
             if self._dflash_present:
                 self._build_dflash(module, optimizer, train=self._dflash_train_enabled)
+            if self._mtp_present:
+                self._build_mtp(module, optimizer, train=self._mtp_train_enabled)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -626,9 +703,10 @@ class VeOmniEngine(FSDPEngine):
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
 
-        # Record local micro-batch count so the DFlash branch can normalize its
-        # loss for gradient accumulation (matches SpecForge accumulation_steps).
+        # Record local micro-batch count so the DFlash / MTP branch can normalize
+        # its loss for gradient accumulation (matches SpecForge accumulation_steps).
         self._dflash_num_micro_batches = max(len(micro_batches), 1)
+        self._mtp_num_micro_batches = self._dflash_num_micro_batches
 
         # Router replay state machine: decide RECORD vs REPLAY for this step.
         # RECORD: R2 compute_log_prob (forward_only=True).
@@ -819,6 +897,11 @@ class VeOmniEngine(FSDPEngine):
             # Collective gather inside; only rank 0 writes the files.
             self.module.save_dflash_checkpoint(os.path.join(local_path, "dflash"))
 
+        if self._mtp_train_enabled and hasattr(self.module, "save_mtp_checkpoint"):
+            import os
+
+            self.module.save_mtp_checkpoint(os.path.join(local_path, "mtp"))
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
@@ -868,6 +951,14 @@ class VeOmniEngine(FSDPEngine):
             else None
         )
 
+        # MTP head: streamed under its native mtp.* names in the SAME (un-prefixed)
+        # stream as the base weights. The vLLM base model skips mtp.* while the vLLM
+        # MTP drafter loads them, so no prefix routing is needed (unlike DFlash).
+        emit_mtp = self._mtp_present and hasattr(self.module, "iter_mtp_weights")
+        mtp_sources = (
+            self.module.mtp_weight_sources() if emit_mtp and hasattr(self.module, "mtp_weight_sources") else None
+        )
+
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
 
@@ -908,6 +999,10 @@ class VeOmniEngine(FSDPEngine):
                 # pre-offload so these gathers stay on GPU.
                 yield from self.module.iter_drafter_weights(sources=drafter_sources)
 
+            if emit_mtp:
+                # Emit the trained MTP head under mtp.* (un-prefixed stream).
+                yield from self.module.iter_mtp_weights(sources=mtp_sources)
+
         # TODO: support VeOmni LoRA
         return param_generator(), None
 
@@ -923,6 +1018,8 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
         if hasattr(self.engine.module, "_dflash_active"):
             self.engine.module._dflash_active = False
+        if hasattr(self.engine.module, "_mtp_active"):
+            self.engine.module._mtp_active = False
         self.engine.module.train()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -953,6 +1050,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
             # Only activate the draft branch (capture hooks + loss) when training.
             # In frozen mode the draft is present but never run on the trainer.
             self.engine.module._dflash_active = self.engine._dflash_train_enabled
+        if hasattr(self.engine.module, "_mtp_active"):
+            self.engine.module._mtp_active = self.engine._mtp_train_enabled
         # TODO: Switch to eval mode after Integrating the CI environment
         # VeOmni (ref: https://github.com/ByteDance-Seed/VeOmni/pull/421)
         self.engine.module.train()
@@ -1089,6 +1188,10 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):
             self._set_dflash_inputs(micro_batch, output_args)
 
+        # MTP: hand the patched base forward the packed per-sample inputs it needs.
+        if self._mtp_train_enabled and getattr(self.module, "_mtp_active", False):
+            self._set_mtp_inputs(micro_batch, output_args)
+
         # Activate VeOmni's chunk_logprobs path: ForCausalLMLoss short-circuits
         # to per-token log_probs/entropy on return_log_probs=True. Pass the
         # already-rolled labels as shift_labels so chunk_logprobs skips its
@@ -1202,6 +1305,71 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
 
         # Normalize for gradient accumulation across local micro-batches.
         scaled_loss = loss / self._dflash_num_micro_batches
+
+        from verl.utils.metric import AggregationType, Metric
+
+        metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        return scaled_loss, metric_dict
+
+    def _set_mtp_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
+        """Stash the packed per-sample inputs the patched forward's MTP branch needs.
+
+        The MTP head consumes the full (pre-SP-slice) packed ``input_ids``, sample
+        boundaries, a packed response loss-mask and the full (m)RoPE positions; the
+        SP context lets the patch gather the sequence-sharded base hidden states.
+        """
+        input_ids_nested = micro_batch["input_ids"]
+        cu_seqlens = input_ids_nested.offsets()
+        input_ids_flat = input_ids_nested.values()
+
+        response_mask = micro_batch.get("response_mask", None)
+        if response_mask is None:
+            raise RuntimeError("MTP requires 'response_mask' in the training micro-batch.")
+        loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+
+        # Full (pre-SP-slice) packed (m)RoPE positions. Keep all grid rows so the
+        # MTP attention matches the base / vLLM rotary; the MTP module strips the
+        # text row when the [text, t, h, w] layout is present.
+        position_ids_nested = micro_batch.get("position_ids", None)
+        position_ids_flat = None
+        if position_ids_nested is not None:
+            pos_vals = position_ids_nested.values() if hasattr(position_ids_nested, "values") else position_ids_nested
+            if pos_vals.dim() == 1:
+                position_ids_flat = pos_vals.reshape(-1)
+            else:
+                # (total_nnz, n_grid) or (n_grid, total_nnz) -> (n_grid, total_nnz).
+                total_nnz = input_ids_flat.numel()
+                if pos_vals.shape[-1] == total_nnz:
+                    position_ids_flat = pos_vals.reshape(-1, total_nnz)
+                else:
+                    position_ids_flat = pos_vals.reshape(total_nnz, -1).transpose(0, 1).contiguous()
+
+        sp_size = self.ulysses_sequence_parallel_size
+        sp_group = self.ulysses_parallel_group
+        sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
+
+        self.module._mtp_inputs = {
+            "input_ids": input_ids_flat,
+            "cu_seqlens": cu_seqlens,
+            "loss_mask": loss_mask_flat,
+            "position_ids": position_ids_flat,
+            "pad_size": output_args.get("pad_size", 0),
+            "sp_group": sp_group,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
+        }
+
+    def _maybe_compute_mtp_loss(
+        self, *, raw_output, model_output, output_args, micro_batch: TensorDict, forward_only: bool
+    ):
+        """Read the gradient-isolated MTP head loss attached by the model patch."""
+        if forward_only or not self._mtp_train_enabled:
+            return None
+        loss = getattr(raw_output, "mtp_loss", None)
+        if loss is None:
+            return None
+        metrics = getattr(raw_output, "mtp_metrics", {}) or {}
+        scaled_loss = loss / self._mtp_num_micro_batches
 
         from verl.utils.metric import AggregationType, Metric
 
