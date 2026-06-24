@@ -142,6 +142,19 @@ class FSDPEngine(BaseEngine):
         # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
         self._uses_fsdp2_cpu_offload_policy = False
 
+        # DFlash speculative-decoding draft (optional add-on; mirrors VeOmniEngine).
+        # On the FSDP engine the draft is *trained* (e.g. offline drafter SFT via
+        # the sft_trainer, or RL co-training under an FSDP actor). Rollout weight
+        # streaming lives in the veomni engine, so here we only gate on enable_train.
+        self.dflash_config = getattr(self.model_config, "dflash", None)
+        self._dflash_train_enabled = (
+            self.dflash_config is not None and self.dflash_config.enable and self.dflash_config.enable_train
+        )
+        self._dflash_present = self._dflash_train_enabled
+        # Set per training step in forward_backward_batch so the draft loss can be
+        # normalized for gradient accumulation across local micro-batches.
+        self._dflash_num_micro_batches = 1
+
         # Defaults for mixed-precision state. _build_fsdp_module overrides these when it
         # runs; subclasses that bypass _build_fsdp_module (e.g. VeOmniEngine) keep the
         # defaults so forward_step / optimizer_step can still read them safely.
@@ -540,6 +553,78 @@ class FSDPEngine(BaseEngine):
 
         logger.info(f"[QAT W4A4] Restored {loaded_count} input_global_scale/input_amax from {model_path}")
 
+    def _dflash_shard_fn(self, transformer):
+        """FSDP2-shard the DFlash draft body so FSDP handles its gradient reduction.
+
+        Sharding the draft as its own FSDP unit means FSDP all-reduces / reshards its
+        gradients across the data-parallel mesh, mirroring how the base model is
+        sharded in :func:`_build_fsdp_module` (bf16 forward params, fp32 reduce).
+        """
+        from torch.distributed._composable.fsdp import fully_shard
+
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=getattr(self, "_autocast_dtype", torch.bfloat16),
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        fsdp_kwargs = {
+            "mesh": self.device_mesh,
+            "mp_policy": mp_policy,
+            "reshard_after_forward": self.engine_config.reshard_after_forward,
+        }
+        transformer = transformer.float()
+        for layer in transformer.layers:
+            fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _build_dflash(self, module, optimizer, train: bool = True):
+        """Apply the DFlash model patch and register its dedicated optimizer group.
+
+        The patch attaches an FSDP-sharded ``dflash_draft`` submodule plus a wrapped
+        forward that computes the gradient-isolated draft loss. The draft params get
+        their own optimizer group (own lr / weight decay), so the base policy's
+        optimization is untouched. When ``dflash.freeze_base`` is set (drafter SFT)
+        the base verifier is frozen: its forward still runs (the draft reads its
+        detached hidden states) but it receives no updates.
+
+        Requires ``strategy='fsdp2'``: the draft is attached *after* FSDP wrapping
+        and relies on in-place ``fully_shard`` so the base ``forward`` (and the
+        per-layer capture hooks) stay on the original module object.
+        """
+        from verl.models.transformers.dflash import apply_dflash_monkey_patch
+
+        if self.engine_config.strategy != "fsdp2":
+            raise ValueError(
+                "DFlash training on the FSDP engine requires engine.strategy='fsdp2' "
+                f"(in-place sharding); got {self.engine_config.strategy!r}."
+            )
+
+        freeze_base = getattr(self.dflash_config, "freeze_base", False)
+        apply_dflash_monkey_patch(
+            module,
+            self.dflash_config,
+            device=get_device_id(),
+            param_dtype=torch.float32 if self.engine_config.mixed_precision is not None else torch.bfloat16,
+            shard_fn=self._dflash_shard_fn,
+            # Require a warm-started draft unless this is from-scratch drafter SFT
+            # (freeze_base); RL co-training should fail loudly on a missing draft.
+            require_warmstart=not (train and freeze_base),
+        )
+
+        if train and freeze_base:
+            # Drafter SFT: only the draft trains; the frozen base is the verifier.
+            for name, param in module.named_parameters():
+                if "dflash_draft" not in name:
+                    param.requires_grad_(False)
+
+        if train:
+            for group in module.dflash_optimizer_param_groups():
+                optimizer.add_param_group(group)
+        else:
+            module.dflash_draft.requires_grad_(False)
+        log_gpu_memory_usage("After build DFlash draft", logger=logger)
+
     def _build_model_optimizer(self):
         from verl.utils.model import print_model_size
 
@@ -567,6 +652,10 @@ class FSDPEngine(BaseEngine):
         if not self.engine_config.forward_only:
             # Initialize optimizer with model parameters and config settings
             optimizer = self._build_optimizer(module)
+            # Attach the DFlash draft + its dedicated optimizer group BEFORE the
+            # scheduler so the draft's base lr is tracked by the lr schedule.
+            if self._dflash_present:
+                self._build_dflash(module, optimizer, train=self._dflash_train_enabled)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -629,6 +718,10 @@ class FSDPEngine(BaseEngine):
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
+
+        # Normalize the (gradient-isolated) DFlash draft loss for grad accumulation
+        # across local micro-batches, matching the base loss's per-micro scaling.
+        self._dflash_num_micro_batches = max(len(micro_batches), 1)
 
         output_lst = []
 
@@ -765,6 +858,11 @@ class FSDPEngine(BaseEngine):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
 
+        # Export the self-contained vLLM-/HF-loadable DFlash drafter alongside the
+        # base checkpoint. Collective gather inside; only rank 0 writes the files.
+        if self._dflash_train_enabled and hasattr(self.module, "save_dflash_checkpoint"):
+            self.module.save_dflash_checkpoint(os.path.join(local_path, "dflash"))
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -883,6 +981,9 @@ class EngineEvalModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        # The DFlash draft branch (capture hooks + loss) only runs while training.
+        if hasattr(self.engine.module, "_dflash_active"):
+            self.engine.module._dflash_active = False
         self.engine.module.eval()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -909,6 +1010,9 @@ class EngineTrainModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        # Activate the gradient-isolated DFlash draft branch only when training.
+        if hasattr(self.engine.module, "_dflash_active"):
+            self.engine.module._dflash_active = getattr(self.engine, "_dflash_train_enabled", False)
         self.engine.module.train()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -1061,6 +1165,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
+
+        # Stash the packed inputs the (gradient-isolated) DFlash draft branch needs.
+        # Only when training the draft and the branch is active (skipped during eval /
+        # log-prob passes). VeOmniEngineWithLMHead calls super() here and then re-sets
+        # the same inputs from its own override; the assignment is idempotent (same
+        # output_args, same tensors), so the veomni RL path is unaffected.
+        if getattr(self, "_dflash_train_enabled", False) and getattr(self.module, "_dflash_active", False):
+            self._set_dflash_inputs(micro_batch, output_args)
 
         return model_inputs, output_args
 
@@ -1320,9 +1432,82 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
             return loss, output
 
-    def _maybe_compute_dflash_loss(self, **kwargs):
-        """Hook for an auxiliary speculative-decoding loss. Default: disabled."""
-        return None
+    def _set_dflash_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
+        """Marshal the packed per-sample inputs the patched forward's draft branch needs.
+
+        The heavy DFlash logic (anchor sampling, masks, loss, metrics) lives in the
+        model patch; here we only hand it the packed ``input_ids``, the sample
+        boundaries (``cu_seqlens``), a packed response loss-mask, the full RoPE
+        positions and the Ulysses SP context.
+
+        The loss-mask is sourced from ``response_mask`` (RL micro-batch) when present,
+        otherwise from the SFT ``loss_mask`` (a packed per-token nested mask that is 1
+        on the supervised/assistant tokens) -- which is exactly the per-token target
+        mask the draft expects, so it is used verbatim without ``build_rmpad_loss_mask``.
+        """
+        input_ids_nested = micro_batch["input_ids"]
+        cu_seqlens = input_ids_nested.offsets()
+        input_ids_flat = input_ids_nested.values()  # (total_nnz,)
+        total_nnz = input_ids_flat.numel()
+
+        response_mask = micro_batch.get("response_mask", None)
+        if response_mask is not None:
+            from verl.models.transformers.dflash import build_rmpad_loss_mask
+
+            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+        else:
+            loss_mask = micro_batch.get("loss_mask", None)
+            if loss_mask is None:
+                raise RuntimeError("DFlash training requires 'response_mask' or 'loss_mask' in the micro-batch.")
+            loss_mask_values = loss_mask.values() if hasattr(loss_mask, "values") else loss_mask.reshape(-1)
+            loss_mask_flat = loss_mask_values.reshape(-1).float()
+
+        # Full (pre-SP-slice) packed RoPE positions from the base input. mRoPE packs
+        # them as (rope_dim, total_nnz); the draft uses standard 1D RoPE, so take the
+        # first (temporal) component.
+        position_ids = micro_batch.get("position_ids", None)
+        position_ids_flat = None
+        if position_ids is not None:
+            pos_vals = position_ids.values() if hasattr(position_ids, "values") else position_ids
+            if pos_vals.dim() > 1:
+                pos_vals = pos_vals[0]
+            position_ids_flat = pos_vals.reshape(-1)
+
+        sp_size = self.ulysses_sequence_parallel_size
+        sp_group = self.ulysses_parallel_group
+        sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
+
+        self.module._dflash_inputs = {
+            "input_ids": input_ids_flat,
+            "cu_seqlens": cu_seqlens,
+            "loss_mask": loss_mask_flat,
+            "position_ids": position_ids_flat,
+            "pad_size": output_args.get("pad_size", 0),
+            "sp_group": sp_group,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
+        }
+
+    def _maybe_compute_dflash_loss(self, *, raw_output, forward_only, **kwargs):
+        """Read the gradient-isolated DFlash draft loss attached by the model patch.
+
+        The patched base forward computes the draft loss + metrics in-line and stashes
+        them on the output; here we just normalize for gradient accumulation and wrap
+        the metrics. Returns ``None`` when DFlash is disabled or produced no loss.
+        """
+        if forward_only or not self._dflash_train_enabled:
+            return None
+        loss = getattr(raw_output, "dflash_loss", None)
+        if loss is None:
+            return None
+        metrics = getattr(raw_output, "dflash_metrics", {}) or {}
+
+        scaled_loss = loss / self._dflash_num_micro_batches
+
+        from verl.utils.metric import AggregationType, Metric
+
+        metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        return scaled_loss, metric_dict
 
 
 @EngineRegistry.register(model_type="value_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

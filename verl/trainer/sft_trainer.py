@@ -390,6 +390,11 @@ class SFTTrainer:
                 if self.engine.is_mp_src_rank_with_outputs():
                     metrics = tu.get(output, "metrics")
 
+                    # Engine auxiliary metrics (e.g. DFlash draft loss/accuracy) come
+                    # back as Metric objects DP-gathered into lists; resolve them to
+                    # scalar floats so the tracker can log them.
+                    metrics = {k: _resolve_metric_value(v) for k, v in metrics.items()}
+
                     # TODO: we can actual accumulate metrics for N steps and perform aggregate metrics
                     for k in ["loss", "grad_norm", "lr", "mfu"]:
                         if k in metrics.keys():
@@ -443,6 +448,36 @@ class SFTTrainer:
                         print(f"Total time for train steps: {train_time:.2f}s")
                         print(f"Final validation metrics: {last_valid_metric}")
                     return
+
+
+def _resolve_metric_value(value):
+    """Coerce an engine metric into a scalar for logging.
+
+    Auxiliary losses (e.g. DFlash) are emitted as ``Metric`` objects and arrive nested
+    (data-parallel x micro-batch lists) because ``postprocess_batch_func`` and the DP
+    allgather each wrap a level. We flatten fully, then reduce: a list of ``Metric`` via
+    ``Metric.aggregate_dp`` (honoring each metric's own MEAN/SUM), a numeric list by
+    mean. Scalars (loss/lr/mfu/perf, added after the allgather) pass through unchanged.
+    """
+    from verl.utils.metric import Metric
+
+    def _flatten(v):
+        if isinstance(v, list):
+            for x in v:
+                yield from _flatten(x)
+        else:
+            yield v
+
+    if not isinstance(value, (list, Metric)):
+        return value
+    flat = [value] if isinstance(value, Metric) else list(_flatten(value))
+    if not flat:
+        return value
+    if isinstance(flat[0], Metric):
+        return Metric.aggregate_dp(flat)
+    if all(isinstance(v, (int, float)) for v in flat):
+        return sum(flat) / len(flat)
+    return value
 
 
 def run_sft(config):
