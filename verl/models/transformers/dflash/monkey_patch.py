@@ -252,15 +252,17 @@ def _run_dflash_branch(model: nn.Module, output):
         weight = _full_detach(lm_weight).to(hidden.dtype).clone()
         return F.linear(hidden, weight)
 
-    # KL / TV distillation: form the teacher next-token distribution from the base
-    # final hidden state + the shared (detached) lm_head. ``clone()`` for the same
-    # FSDP2 reshard-free reason as ``logits_fn`` -- the chunked loss saves the
-    # weight for its backward recompute.
+    # Always hand the loss a head-owned (detached) lm_head clone so EVERY loss
+    # type -- CE included -- runs through the configurable memory-efficient
+    # backend (``loss_backend`` = chunked / triton / torch) instead of the dense
+    # ``logits_fn`` (M, V) fallback. ``clone()`` for the same FSDP2 reshard-free
+    # reason as ``logits_fn``: the chunked / triton kernels save this weight for
+    # their backward recompute, after the base unit may have resharded.
+    # KL / TV / e2e_tv additionally need the base final hidden (teacher) signal.
     loss_type = getattr(cfg, "loss_type", "ce")
-    lm_head_weight = None
+    lm_head_weight = _full_detach(lm_weight).clone()
     target_final_hidden = None
     if loss_type in ("kl", "tv", "e2e_tv"):
-        lm_head_weight = _full_detach(lm_weight).clone()
         target_final_hidden = _gather_final_hidden(model, inputs)
 
     loss, metrics = dflash_train_forward(

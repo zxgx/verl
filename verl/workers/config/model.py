@@ -191,10 +191,14 @@ class MtpConfig(BaseConfig):
         mtp_loss_scaling_factor: MTP loss scaling factor (Megatron path).
 
     Draft/warm-start (VeOmni path):
-        draft_model_path: optional directory of MTP weights to warm-start from. When
-            ``None`` the module is warm-started from the base checkpoint's native
-            ``mtp.*`` weights (they share the base model directory) and otherwise
-            randomly initialized.
+        init_from_scratch: when ``True`` the MTP head is randomly initialized
+            (HF-style ``normal_(0, initializer_range)``) instead of warm-starting
+            from the target checkpoint's native ``mtp.*`` block. Use this to SFT a
+            fresh drafter from scratch. Only valid with ``enable_train=True`` (a
+            frozen rollout-only head needs trained weights). Default ``False``.
+            When ``False`` the head is always warm-started from the target model
+            path's ``mtp.*`` weights, and a checkpoint lacking that block is a hard
+            error.
 
     Draft-supervision loss (shared with DFlash, see
     ``verl/models/transformers/draft_loss.py``):
@@ -246,8 +250,9 @@ class MtpConfig(BaseConfig):
     detach_encoder: bool = False
     mtp_loss_scaling_factor: float = 0.1
 
-    # VeOmni / FSDP warm-start.
-    draft_model_path: Optional[str] = None
+    # Randomly initialize the MTP head (ignore any mtp.* warm-start weights) so it
+    # can be SFT'd from scratch. Only valid with enable_train=True.
+    init_from_scratch: bool = False
 
     # Draft-supervision loss (unified with DFlash).
     loss_type: str = "ce"
@@ -263,6 +268,13 @@ class MtpConfig(BaseConfig):
     # Optimization for the dedicated MTP parameter group (VeOmni / FSDP path).
     lr: float = 6e-4
     weight_decay: float = 0.0
+
+    # Drafter-only SFT warm-up (VeOmni / FSDP path). When True *and* ``enable_train``
+    # is set, the engine freezes every base/target parameter (``requires_grad=False``)
+    # so only the MTP head is optimized -- the supervised objective becomes the MTP
+    # loss alone (the base CE term has no trainable leaves and degrades to a frozen
+    # diagnostic). Leave False for RL co-training, where the base policy is updated.
+    freeze_base: bool = False
 
     speculative_algorithm: str = "EAGLE"
     speculative_num_steps: int = 3
@@ -280,6 +292,11 @@ class MtpConfig(BaseConfig):
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(
                 f"mtp.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"
+            )
+        if self.init_from_scratch and not self.enable_train:
+            raise ValueError(
+                "mtp.init_from_scratch=True requires mtp.enable_train=True: a randomly-initialized "
+                "head must be trained (a frozen rollout-only head needs warm-start weights)."
             )
 
 

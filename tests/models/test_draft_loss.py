@@ -149,6 +149,26 @@ def test_ce_chunked_backward():
     )
 
 
+@pytest.mark.parametrize("backend", ["torch", "chunked"])
+def test_ce_backend_matches_native_cross_entropy(backend):
+    """Every CPU CE backend (torch / chunked) reproduces native ``F.cross_entropy``
+    in both the forward value and the d_hidden / d_weight gradients. This guards the
+    CE path that ``mtp``/``dflash`` now route through ``loss_backend`` (instead of the
+    dense logits fallback)."""
+    s_h, s_w, _, _, target_ids = _make_inputs("cpu", seed=5)
+    native = F.cross_entropy((s_h @ s_w.T).float(), target_ids, reduction="none")
+    g = torch.randn_like(native)
+    dh_ref, dw_ref = torch.autograd.grad((native * g).sum(), (s_h, s_w))
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    out = ce_loss(s_h2, s_w2, target_ids, chunk_size=8, backend=backend)
+    torch.testing.assert_close(out, native, atol=1e-5, rtol=1e-4)
+    dh, dw = torch.autograd.grad((out * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh, dh_ref, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(dw, dw_ref, atol=1e-4, rtol=1e-3)
+
+
 @pytest.mark.parametrize("direction", ["forward", "reverse"])
 def test_kl_chunked_backward(direction):
     _check_backend_grads(

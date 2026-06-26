@@ -46,10 +46,21 @@ the per-depth TV distances into the multi-step acceptance objective (Eq. 13).
 The supervision / loss helpers are shared with DFlash
 (``verl/models/transformers/draft_loss.py``) so ``loss_type`` ``ce`` / ``kl`` /
 ``tv`` behave identically across the two speculative heads. Under Ulysses SP the
-caller gathers the base hidden states to the full sequence, so the MTP forward is
-run replicated on every SP rank (it is a single small layer); the scalar loss is
-identical across the SP group, so FSDP's mean reduction over the
-``dp_shard x sp`` mesh recovers the single-rank gradient.
+caller gathers the base hidden states to the full sequence (so the single MTP
+layer's causal attention sees the whole context), and the *expensive* per-token
+loss -- the vocab projection + CE/KL/TV, which dominates cost/memory for a head
+over a ~150k vocab -- is **partitioned across the SP group**: each rank
+supervises a strided slice of the anchor positions, the global supervised-token
+count is all-reduced, and the per-rank loss is scaled by ``sp_size`` so FSDP's
+mean reduction over the ``dp_shard x sp`` mesh recovers the single-rank
+full-batch gradient (this mirrors the DFlash draft head). The single attention
+layer's forward is still computed on the full sequence per rank (a subset of
+causal queries cannot be cheaply expressed in the packed flash-varlen layout),
+but that layer is tiny relative to the partitioned vocab loss.
+
+Expert parallelism is **not** supported for the MTP head: it is dense-only and
+FSDP-sharded (see ``builder._assert_dense_base`` / the engine ``_build_mtp``
+guard); MoE bases and ``expert_parallel_size > 1`` are rejected up front.
 """
 
 from typing import Callable, Optional
@@ -59,14 +70,31 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 
-def _packed_sample_geometry(cu_seqlens: torch.Tensor, total_nnz: int, device):
-    """Per-token (relative position, sample length, absolute sample end)."""
+def _packed_sample_ends(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    """Per-token absolute end index of the sample it belongs to (``(total_nnz,)``).
+
+    This is all the per-token geometry the depth bounds check needs: a label at
+    absolute index ``t + label_off`` is in-sample iff ``t + label_off < sample_end``
+    (equivalent to the per-sample ``rel_pos < seg_len - label_off`` test, but with a
+    single ``repeat_interleave`` instead of three, and without depending on the
+    optional / possibly-mRoPE ``position_ids``).
+    """
     lens = cu_seqlens.diff()
-    seg_start = torch.repeat_interleave(cu_seqlens[:-1], lens)
-    seg_len = torch.repeat_interleave(lens, lens)
-    sample_end = torch.repeat_interleave(cu_seqlens[1:], lens)
-    rel_pos = torch.arange(total_nnz, device=device) - seg_start
-    return rel_pos, seg_len, sample_end
+    return torch.repeat_interleave(cu_seqlens[1:], lens)
+
+
+def _partition_positions(total_nnz: int, sp_size: int, sp_rank: int, arange: torch.Tensor):
+    """Strided split of anchor positions across the SP group.
+
+    Returns ``(own_mask, partition_mode)``. ``own_mask`` is a ``(total_nnz,)``
+    boolean selecting this rank's anchors (``pos % sp_size == sp_rank``); it is
+    ``None`` when partitioning is disabled. We fall back to replication
+    (``partition_mode=False``) when SP is off or the sequence is shorter than the
+    SP group, so no rank is ever left without a supervised anchor / backward op.
+    """
+    if sp_size <= 1 or total_nnz < sp_size:
+        return None, False
+    return (arange % sp_size) == sp_rank, True
 
 
 def _shift_ids(input_ids: torch.Tensor, offset: int) -> torch.Tensor:
@@ -102,6 +130,8 @@ def mtp_train_forward(
     loss_backend: str = "chunked",
     loss_chunk_size: int = 1024,
     sp_group: Optional[dist.ProcessGroup] = None,
+    sp_size: int = 1,
+    sp_rank: int = 0,
 ):
     """Run one packed MTP training forward + loss, unrolled over ``num_steps`` depths.
 
@@ -121,19 +151,33 @@ def mtp_train_forward(
             DFlash draft losses (``draft_loss.py``). For ``kl`` / ``tv`` / ``e2e_tv``
             the teacher distribution for predicting absolute position ``p`` is read
             from ``target_final_hidden[p - 1]`` (the base hidden that produced it).
-        sp_group: unused for the loss math (kept for symmetry / future use); the
-            forward is replicated across the SP group.
+        sp_group / sp_size / sp_rank: Ulysses sequence-parallel context. The base
+            hidden states are gathered to the full sequence (so the single MTP
+            layer's causal attention still sees the whole context), but the
+            expensive per-token loss (the vocab projection + CE/KL/TV) is
+            *partitioned* across the SP group: each rank supervises a strided
+            slice of the anchor positions, the global weight-sum is all-reduced,
+            and the loss is scaled by ``sp_size`` so FSDP's mean reduction over
+            the ``dp_shard x sp`` mesh recovers the single-rank full-batch
+            gradient (mirrors the DFlash draft head).
 
     Returns:
         ``(loss, metrics)``; a zeroed loss + default metrics when no position is
-        supervised at any depth.
+        supervised at any depth (and, under SP partitioning, across the group).
     """
     device = input_ids.device
     total_nnz = input_ids.shape[0]
     max_seqlen = int(cu_seqlens.diff().max().item()) if cu_seqlens.numel() > 1 else total_nnz
     num_steps = max(int(num_steps), 1)
     arange = torch.arange(total_nnz, device=device)
-    rel_pos, seg_len, _sample_end = _packed_sample_geometry(cu_seqlens, total_nnz, device)
+    sample_end = _packed_sample_ends(cu_seqlens)
+
+    # Partition the supervised anchors across the SP group (strided so clustered
+    # response regions stay balanced). ``partition_mode`` is False when SP is off
+    # or the sequence is too short to split, in which case the loss is computed
+    # replicated and identical on every rank (FSDP mean is then a no-op).
+    own_mask, partition_mode = _partition_positions(total_nnz, sp_size, sp_rank, arange)
+    do_sp = partition_mode and sp_group is not None
 
     is_e2e = loss_type == "e2e_tv"
     # Per-depth metric grids (no-grad); per-depth differentiable TV grid for e2e.
@@ -160,9 +204,12 @@ def mtp_train_forward(
         )
 
         label_off = d + 2
-        label_indices = (arange + label_off).clamp(max=total_nnz - 1)
-        in_bounds = rel_pos < (seg_len - label_off)
+        abs_label = arange + label_off
+        in_bounds = abs_label < sample_end
+        label_indices = abs_label.clamp(max=total_nnz - 1)
         valid_d = in_bounds & (loss_mask[label_indices] > 0.5)
+        if own_mask is not None:
+            valid_d = valid_d & own_mask
         target_ids_d = input_ids[label_indices]
 
         keep_idx = torch.nonzero(valid_d, as_tuple=False).flatten()
@@ -208,41 +255,62 @@ def mtp_train_forward(
         # Chain: the next depth consumes this depth's (post-norm) hidden output.
         prev_hidden = mtp_hidden
 
-    if not any_supervised:
+    # Non-SP (or replicated) empty micro-batch: safe to early-out with no collective.
+    if not any_supervised and not do_sp:
         zero = prev_hidden.sum() * 0.0
         return zero, {"mtp/loss": 0.0, "mtp/ce": 0.0, "mtp/accuracy": 0.0, "mtp/acceptance_length": 1.0}
 
     if is_e2e:
-        loss = _aggregate_e2e_tv(tv_cols, valid_grid)
+        numerator, weight_sum = _aggregate_e2e_tv(tv_cols, valid_grid)
+    if not any_supervised:
+        # This rank's SP slice is empty, but peers may have anchors: keep an
+        # on-graph zero numerator (and zero weight) so backward has an op and the
+        # all-reduce below stays collective-balanced across the SP group.
+        numerator = prev_hidden.sum() * 0.0
+        weight_sum = prev_hidden.new_zeros(())
+
+    # Combine over the SP group: the numerator stays local (on-graph); only the
+    # weight-sum (no grad) is all-reduced, and the per-rank loss is scaled by
+    # sp_size so FSDP's mean over the SP mesh recovers the full-batch gradient.
+    if do_sp:
+        global_weight_sum = weight_sum.detach().clone()
+        dist.all_reduce(global_weight_sum, op=dist.ReduceOp.SUM, group=sp_group)
+        loss = float(sp_size) * numerator / (global_weight_sum + 1e-6)
     else:
         loss = numerator / (weight_sum + 1e-6)
 
-    metrics = _build_metrics(step_stats, correct_grid, valid_grid, num_steps)
+    metrics = _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group if do_sp else None)
     return loss, metrics
 
 
-def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor) -> torch.Tensor:
+def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor):
     """Compose the per-depth TV distances into the multi-step e2e TV loss (Eq. 13).
 
     ``tv_cols`` holds one ``(total_nnz,)`` differentiable TV vector per depth (zero
     on unsupervised rows); the acceptance chain is anchored at every position whose
     depth-0 step is supervised so the composition matches the rollout draft chain.
+    Returns ``(numerator, weight_sum)`` (the numerator on-graph) so the caller can
+    apply the same SP all-reduce / scaling path as the per-token losses.
     """
     from ..draft_loss import e2e_multi_step_tv
 
     tv_grid = torch.stack(tv_cols, dim=1)  # (total_nnz, K)
     anchor_mask = valid_grid[:, 0] > 0.5
     if anchor_mask.sum() == 0:
-        return tv_grid.sum() * 0.0
+        return tv_grid.sum() * 0.0, tv_grid.new_zeros(())
     tv_anchor = tv_grid[anchor_mask]
     valid_anchor = valid_grid[anchor_mask]
     e2e, gamma = e2e_multi_step_tv(tv_anchor, valid_anchor)
     block_has = (gamma > 0).to(e2e.dtype)
-    return (e2e * block_has).sum() / (block_has.sum() + 1e-6)
+    return (e2e * block_has).sum(), block_has.sum()
 
 
-def _build_metrics(step_stats, correct_grid, valid_grid, num_steps):
-    """Per-depth accuracy / loss + greedy acceptance length, reduced in one host sync."""
+def _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group=None):
+    """Per-depth accuracy / loss + greedy acceptance length, reduced in one host sync.
+
+    Under SP partitioning each rank only filled its own anchor slice, so the packed
+    stat vector is all-reduced (SUM) across ``sp_group`` to report full-batch metrics.
+    """
     with torch.no_grad():
         # Greedy acceptance length over anchors whose depth-0 step is supervised.
         accept_terms = torch.cumprod(correct_grid * valid_grid, dim=1)  # (T, K)
@@ -250,7 +318,10 @@ def _build_metrics(step_stats, correct_grid, valid_grid, num_steps):
         anchor_mask = valid_grid[:, 0]
         acc_num = (accept_len * anchor_mask).sum()
         acc_den = anchor_mask.sum()
-        packed = torch.cat([step_stats.reshape(-1), torch.stack([acc_num, acc_den])]).tolist()
+        packed_t = torch.cat([step_stats.reshape(-1), torch.stack([acc_num, acc_den])])
+        if sp_group is not None:
+            dist.all_reduce(packed_t, op=dist.ReduceOp.SUM, group=sp_group)
+        packed = packed_t.tolist()
 
     stats = packed[: num_steps * 4]
     acc_num, acc_den = packed[-2], packed[-1]

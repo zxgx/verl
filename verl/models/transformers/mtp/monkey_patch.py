@@ -44,12 +44,28 @@ from ..dflash.monkey_patch import (
     _normalize_device,
     _stream_device,
 )
-from .builder import MTP_WEIGHT_PREFIX, build_mtp_module
+from .builder import MTP_WEIGHT_PREFIX, build_mtp_module, get_text_config, is_moe_base
 from .online import mtp_train_forward
 
 logger = logging.getLogger(__file__)
 
-_MTP_LAYER_CLASS = "Qwen3_5MTPLayer"
+# MTP decoder-layer classes that FSDP must treat as atomic wrap units.
+_MTP_LAYER_CLASSES = ("Qwen3_5MTPLayer", "Qwen3_5MoeMTPLayer")
+_MOE_SPARSE_BLOCK_CLASS = "Qwen3_5MoeSparseMoeBlock"
+
+
+def _find_moe_sparse_block_cls(model: nn.Module):
+    """Return the base policy's sparse-MoE block class (or None for dense bases).
+
+    Reusing the *exact* class the base model was built with (VeOmni's patched
+    ``Qwen3_5MoeSparseMoeBlock``) keeps the MTP experts on the same fused MoE
+    kernel + expert-parallel all-to-all path as the policy, rather than coupling
+    to a specific GPU/NPU import.
+    """
+    for module in model.modules():
+        if module.__class__.__name__ == _MOE_SPARSE_BLOCK_CLASS:
+            return module.__class__
+    return None
 
 
 def _make_mtp_final_hook(model: nn.Module):
@@ -107,10 +123,14 @@ def _run_mtp_branch(model: nn.Module, output):
         weight = _full_detach(lm_weight).to(hidden.dtype).clone()
         return F.linear(hidden, weight)
 
+    # Always hand the loss a head-owned (detached) lm_head clone so EVERY loss
+    # type -- CE included -- runs through the configurable memory-efficient
+    # backend (``loss_backend`` = chunked / triton / torch) instead of the dense
+    # ``logits_fn`` (M, V) fallback. ``clone()`` for the same FSDP2 reshard-free
+    # reason as ``logits_fn``: the chunked / triton kernels save this weight for
+    # their backward recompute, after the base unit may have resharded.
     loss_type = getattr(cfg, "loss_type", "ce")
-    lm_head_weight = None
-    if loss_type in ("kl", "tv", "e2e_tv"):
-        lm_head_weight = _full_detach(lm_weight).clone()
+    lm_head_weight = _full_detach(lm_weight).clone()
 
     loss, metrics = mtp_train_forward(
         mtp_module=model.mtp_module,
@@ -132,6 +152,8 @@ def _run_mtp_branch(model: nn.Module, output):
         loss_backend=getattr(cfg, "loss_backend", "chunked"),
         loss_chunk_size=getattr(cfg, "loss_chunk_size", 1024),
         sp_group=inputs.get("sp_group", None),
+        sp_size=inputs.get("sp_size", 1),
+        sp_rank=inputs.get("sp_rank", 0),
     )
     if loss is None:
         return None, {}
@@ -170,23 +192,130 @@ def _mtp_weight_sources(self):
     return {name: tensor.detach() for name, tensor in self.mtp_module.state_dict().items()}
 
 
+def _gather_ep_experts(local_tensor: torch.Tensor) -> torch.Tensor:
+    """All-gather an EP-local expert tensor ``(E_local, ...)`` to the full ``(E, ...)``.
+
+    ``ParallelPlan.apply`` slices the expert dim into *plain local* parameters
+    (the EP dim is not tracked by the FSDP DTensor mesh), so reconstructing the
+    full expert stack for export needs an explicit all-gather over ``ep_group``.
+    Concatenation follows ``ep_rank`` order, which matches the ``Shard(0)``
+    redistribute used at slice time.
+    """
+    from veomni.distributed import parallel_state
+
+    ps = parallel_state.get_parallel_state()
+    if not ps.ep_enabled:
+        return local_tensor
+    local = local_tensor.contiguous()
+    gathered = [torch.empty_like(local) for _ in range(ps.ep_size)]
+    dist.all_gather(gathered, local, group=ps.ep_group)
+    return torch.cat(gathered, dim=0)
+
+
+def _unfuse_mtp_experts(name: str, full_tensor: torch.Tensor):
+    """Yield per-expert HF keys from a fused expert tensor (export layout).
+
+    ``...experts.gate_up_proj`` ``(E, 2I, H)`` -> per-expert ``gate_proj`` ``(I, H)``
+    + ``up_proj`` ``(I, H)``; ``...experts.down_proj`` ``(E, H, I)`` -> per-expert
+    ``down_proj`` ``(H, I)``. Mirrors :func:`builder._fuse_moe_expert_state_dict`.
+    """
+    prefix, leaf = name.rsplit(".", 1)
+    num_experts = full_tensor.shape[0]
+    if leaf == "gate_up_proj":
+        half = full_tensor.shape[1] // 2
+        for e in range(num_experts):
+            yield f"{prefix}.{e}.gate_proj.weight", full_tensor[e, :half, :].contiguous()
+            yield f"{prefix}.{e}.up_proj.weight", full_tensor[e, half:, :].contiguous()
+    elif leaf == "down_proj":
+        for e in range(num_experts):
+            yield f"{prefix}.{e}.down_proj.weight", full_tensor[e].contiguous()
+
+
+def _iter_mtp_export_items(self, sources, gather_fn):
+    """Yield ``(name_without_prefix, full_tensor)`` in the checkpoint layout.
+
+    Dense heads pass through unchanged. MoE heads EP-gather + unfuse the fused
+    ``experts.{gate_up,down}_proj`` parameters into the per-expert HF keys that
+    the input checkpoint (and vLLM's ``Qwen3_5MultiTokenPredictor``) expect.
+    ``gather_fn`` resolves the (FSDP-sharded) tensor to a full local tensor.
+
+    The fused-expert keys are detected *structurally* (not via the module class)
+    because FSDP2 ``fully_shard`` rewrites the module's class name.
+    """
+    items = sources.items() if sources is not None else self.mtp_module.state_dict().items()
+    for name, tensor in items:
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf in ("gate_up_proj", "down_proj") and name.endswith("experts." + leaf):
+            full = _gather_ep_experts(gather_fn(tensor))
+            yield from _unfuse_mtp_experts(name, full)
+        else:
+            yield name, gather_fn(tensor)
+
+
 def _iter_mtp_weights(self, sources=None):
     """Yield ``("mtp.<name>", full_tensor)`` for the vLLM MTP drafter.
 
     Emitted in the same (un-prefixed) stream as the base weights: vLLM's base
     Qwen3.5 model skips ``mtp.*`` while the MTP drafter remaps ``mtp.* -> model.*``
     and loads them. The shared ``embed_tokens`` / ``lm_head`` ride along in the
-    base weight stream (and are tied), so they are not re-emitted here.
+    base weight stream (and are tied), so they are not re-emitted here. MoE heads
+    stream per-expert ``experts.{e}.*`` keys (vLLM fuses them internally).
     """
     device = getattr(self, "_mtp_device", None) or _stream_device()
-    items = sources.items() if sources is not None else self.mtp_module.state_dict().items()
-    for name, tensor in items:
-        yield MTP_WEIGHT_PREFIX + name, _full_detach_on_device(tensor, device)
+    for name, tensor in _iter_mtp_export_items(self, sources, lambda t: _full_detach_on_device(t, device)):
+        yield MTP_WEIGHT_PREFIX + name, tensor
+
+
+def _collect_hf_expert_full_state(self):
+    """Collective EP-gather of MoE expert weights for the single-file HF export.
+
+    verl's rank-0-only full state dict gathers the FSDP mesh but **not** the
+    expert-parallel mesh, so on each rank the experts are an EP-local slice. This
+    walks the live (sharded) params on every rank, FSDP- and EP-gathers the
+    expert tensors, and returns the COMPLETE expert weights to merge into the
+    rank-0 HF state dict so the embedded ``mtp.*`` head and its frozen target ship
+    in one checkpoint matching the input layout:
+
+    * base MoE experts -> full **fused** ``experts.{gate_up,down}_proj`` (the
+      transformers ``@use_experts_implementation`` save hook then unfuses them to
+      the per-expert layout, so feeding the full 256-expert fused tensor yields a
+      complete per-expert base, matching the input);
+    * the trained MTP head -> per-expert ``mtp.*`` keys (gather + unfuse), since
+      the base save model has no ``mtp`` submodule to convert them.
+
+    Collective: **every rank must call this**. Returned tensors are CPU/float32
+    and only consumed on rank 0. Returns ``{}`` for dense bases / non-MoE heads
+    (then the normal rank-0 full state dict + aux rename path is already
+    complete).
+    """
+    out: dict[str, torch.Tensor] = {}
+    # Base MoE experts (skip the MTP head's own params; handled separately).
+    for name, tensor in self.state_dict().items():
+        if name.startswith("mtp_module."):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf in ("gate_up_proj", "down_proj") and name.endswith("experts." + leaf):
+            full = _gather_ep_experts(_full_detach(tensor))
+            out[name] = full.to("cpu", torch.float32).contiguous()
+    # MTP head: only the (MoE) per-expert keys; dense / non-expert mtp params are
+    # handled by the rank-0 aux rename path (mtp_module.* -> mtp.*).
+    if hasattr(self, "mtp_module"):
+        for name, tensor in _iter_mtp_export_items(self, None, _full_detach):
+            if ".mlp.experts." in name:
+                out[MTP_WEIGHT_PREFIX + name] = tensor.to("cpu", torch.float32).contiguous()
+    return out
 
 
 def _save_mtp_checkpoint(self, save_dir: str):
-    """Export the trained MTP weights as ``mtp.*`` safetensors (rank 0 writes)."""
-    flat = {MTP_WEIGHT_PREFIX + name: _full_detach(t).cpu() for name, t in self.mtp_module.state_dict().items()}
+    """Export the trained MTP weights as ``mtp.*`` safetensors (rank 0 writes).
+
+    The full-tensor / EP all-gathers are collective, so every rank walks the
+    state dict; only rank 0 writes the file.
+    """
+    flat = {
+        MTP_WEIGHT_PREFIX + name: tensor.cpu()
+        for name, tensor in _iter_mtp_export_items(self, None, _full_detach)
+    }
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
     if rank == 0:
         os.makedirs(save_dir, exist_ok=True)
@@ -209,13 +338,25 @@ def apply_mtp_monkey_patch(
     require_warmstart: bool = False,
 ) -> nn.Module:
     """Attach + wire the trainable Qwen3.5 MTP head onto ``model`` in place."""
-    module, warm_started = build_mtp_module(mtp_config, hf_config, base_model_path, dtype=param_dtype)
+    moe_block_cls = None
+    if is_moe_base(get_text_config(hf_config)):
+        moe_block_cls = _find_moe_sparse_block_cls(model)
+        if moe_block_cls is None:
+            raise RuntimeError(
+                "MoE base detected for MTP, but no Qwen3_5MoeSparseMoeBlock module was found on the "
+                "base model. The MoE MTP head must reuse the policy's sparse block for the fused "
+                "expert-parallel kernel."
+            )
+    module, warm_started = build_mtp_module(
+        mtp_config, hf_config, base_model_path, dtype=param_dtype, moe_block_cls=moe_block_cls
+    )
     if require_warmstart and not warm_started:
         raise ValueError(
             "MTP frozen mode (mtp.enable_train=False, mtp.enable_rollout=True) requires real warm-start "
-            "weights, but none were found under the base checkpoint's mtp.* block or "
-            f"mtp.draft_model_path={mtp_config.draft_model_path!r}. A randomly-initialized frozen MTP head "
-            "yields ~0 acceptance. Provide trained weights or set mtp.enable_train=True."
+            "weights from the target checkpoint's mtp.* block, but the head was initialized from scratch "
+            "(mtp.init_from_scratch=True). A randomly-initialized frozen MTP head yields ~0 acceptance. "
+            "Use a target checkpoint with trained mtp.* weights and set mtp.init_from_scratch=False, or "
+            "set mtp.enable_train=True."
         )
     if device is not None:
         module = module.to(device)
@@ -238,8 +379,9 @@ def apply_mtp_monkey_patch(
     model._mtp_hook_handles = [final_norm.register_forward_hook(_make_mtp_final_hook(model))]
 
     nsl = list(getattr(model, "_no_split_modules", None) or [])
-    if _MTP_LAYER_CLASS not in nsl:
-        model._no_split_modules = nsl + [_MTP_LAYER_CLASS]
+    layer_cls_name = type(module.layers[0]).__name__
+    if layer_cls_name not in nsl:
+        model._no_split_modules = nsl + [layer_cls_name]
 
     model._mtp_active = False
     model._mtp_inputs = None
@@ -263,6 +405,10 @@ def apply_mtp_monkey_patch(
     model.iter_mtp_weights = MethodType(_iter_mtp_weights, model)
     model.mtp_weight_sources = MethodType(_mtp_weight_sources, model)
     model.save_mtp_checkpoint = MethodType(_save_mtp_checkpoint, model)
+    # Collective hook the checkpoint manager calls to EP-gather the experts so
+    # the embedded HF file carries the COMPLETE target + mtp.* head (single-file
+    # rule). No-op for dense bases.
+    model.collect_hf_expert_full_state = MethodType(_collect_hf_expert_full_state, model)
 
     model.forward = MethodType(_make_patched_forward(model.forward), model)
 

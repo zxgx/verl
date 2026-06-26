@@ -311,6 +311,9 @@ class VeOmniEngine(FSDPEngine):
             and not self.engine_config.forward_only
         )
         self._mtp_num_micro_batches = 1
+        # Drafter-only SFT warm-up: freeze the target model and train only the MTP
+        # head. Only meaningful while the MTP loss is actually being optimized.
+        self._mtp_freeze_base = self._mtp_train_enabled and bool(getattr(self.mtp_config, "freeze_base", False))
         if self._dflash_present and self._mtp_present:
             raise RuntimeError(
                 "DFlash and MTP speculative heads cannot be enabled together on the VeOmni engine; "
@@ -490,8 +493,77 @@ class VeOmniEngine(FSDPEngine):
         fully_shard(transformer, **fsdp_kwargs)
         return transformer
 
+    def _mtp_moe_shard_fn(self, transformer):
+        """Parallelize the MoE MTP head: EP-slice experts + FSDP2 (mirrors the base).
+
+        Replicates the expert-parallel path of veomni's ``parallelize_model_fsdp2``
+        on the standalone MTP submodule so its experts ride the *same* fused MoE
+        kernel + EP all-to-all as the base policy:
+
+        1. ``ParallelPlan.apply`` slices the fused ``experts.{gate_up,down}_proj``
+           along the expert dim onto the ``ep`` mesh (each rank keeps 256/ep_size
+           experts).
+        2. ``fully_shard`` each layer's experts on the ``ep_fsdp`` sub-mesh
+           (``Shard(1)``) with the EP gradient-divide factor, so their grads are
+           DTensors on the ``ep_fsdp`` mesh and the VeOmni ``MultiOptimizer``
+           routes them to the dedicated EP sub-optimizer.
+        3. ``fully_shard`` the rest of each layer (attention / gate / shared
+           expert / norms) and the root on the regular ``fsdp_mesh``.
+        """
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+        from torch.distributed._tensor import Shard
+        from veomni.distributed.parallel_plan import ParallelPlan
+
+        ps = parallel_state.get_parallel_state()
+        transformer = transformer.float()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+            "mp_policy": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=True,
+            ),
+        }
+
+        if ps.ep_enabled:
+            ep_plan = {
+                "ep": {
+                    "layers.*.mlp.experts.gate_up_proj": Shard(0),
+                    "layers.*.mlp.experts.down_proj": Shard(0),
+                }
+            }
+            ParallelPlan(extra_parallel_plan=ep_plan).apply(
+                transformer, {"ep": ps.extra_parallel_fsdp_device_mesh["ep"]}
+            )
+            ep_fsdp_kwargs = dict(fsdp_kwargs)
+            ep_fsdp_kwargs["mesh"] = ps.extra_parallel_fsdp_device_mesh["ep"]["ep_fsdp"]
+            ep_fsdp_kwargs["shard_placement_fn"] = lambda param: Shard(1)
+            grad_divide = ps.ep_gradient_divide_factor
+            for layer in transformer.layers:
+                experts = layer.mlp.experts
+                fully_shard(experts, **ep_fsdp_kwargs)
+                experts.set_gradient_divide_factor(grad_divide)
+                fully_shard(layer, **fsdp_kwargs)
+        else:
+            for layer in transformer.layers:
+                fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
     def _build_mtp(self, module, optimizer, train: bool = True):
-        """Apply the MTP model patch and (when training) register its optimizer group."""
+        """Apply the MTP model patch and (when training) register its optimizer group.
+
+        Dense bases use FSDP-only sharding (``_mtp_shard_fn``); MoE bases use the
+        EP-aware ``_mtp_moe_shard_fn`` so the MTP experts shard + run exactly like
+        the base policy's experts. Sequence parallelism (Ulysses) is supported in
+        both (the per-token loss is partitioned across the SP group in
+        ``mtp_train_forward``); EP for the dense head is a no-op (no experts).
+        """
+        from verl.models.transformers.mtp.builder import get_text_config, is_moe_base
+
+        is_moe = is_moe_base(get_text_config(self.model_config.hf_config))
+        shard_fn = self._mtp_moe_shard_fn if is_moe else self._mtp_shard_fn
         apply_mtp_monkey_patch(
             module,
             self.mtp_config,
@@ -499,7 +571,7 @@ class VeOmniEngine(FSDPEngine):
             self.model_config.local_path,
             device=get_device_id(),
             param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
-            shard_fn=self._mtp_shard_fn,
+            shard_fn=shard_fn,
             require_warmstart=not train,
         )
         if train:
@@ -512,6 +584,28 @@ class VeOmniEngine(FSDPEngine):
         else:
             module.mtp_module.requires_grad_(False)
         log_gpu_memory_usage("After build MTP head", logger=logger)
+
+    def _freeze_base_for_drafter_sft(self, module) -> None:
+        """Freeze every base/target parameter so only the speculative head trains.
+
+        Used by the drafter SFT warm-up (``mtp.freeze_base=True``): the MTP head is
+        gradient-isolated from the base already, so freezing the base leaves the MTP
+        loss as the sole trainable objective (the base CE term has no trainable
+        leaves and becomes a frozen perplexity diagnostic). The MTP / DFlash
+        submodules keep their ``requires_grad`` so they remain trainable.
+        """
+        aux_prefixes = ("mtp_module.", "dflash_draft.")
+        num_frozen = 0
+        for name, p in module.named_parameters():
+            if name.startswith(aux_prefixes):
+                continue
+            if p.requires_grad:
+                p.requires_grad_(False)
+                num_frozen += 1
+        logger.info(
+            "VeOmniEngine: drafter SFT warm-up — froze %d base parameter tensor(s); training the MTP head only.",
+            num_frozen,
+        )
 
     def _get_model_config_path(self):
         """Return the config path (or PretrainedConfig) for build_foundation_model.
@@ -575,6 +669,12 @@ class VeOmniEngine(FSDPEngine):
                 self._build_dflash(module, optimizer, train=self._dflash_train_enabled)
             if self._mtp_present:
                 self._build_mtp(module, optimizer, train=self._mtp_train_enabled)
+            # Drafter-only SFT warm-up: freeze the target model after the optimizer
+            # (and MTP group) are built. The base tensors stay in the optimizer
+            # groups but receive no gradient, so AdamW skips them and allocates no
+            # optimizer state for them; only the MTP head is updated.
+            if self._mtp_freeze_base:
+                self._freeze_base_for_drafter_sft(module)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -894,13 +994,16 @@ class VeOmniEngine(FSDPEngine):
         if self._dflash_train_enabled and hasattr(self.module, "save_dflash_checkpoint"):
             import os
 
+            # DFlash is a standalone drafter: export it to its own directory
+            # (separate target + drafter dirs, matching the input layout).
             # Collective gather inside; only rank 0 writes the files.
             self.module.save_dflash_checkpoint(os.path.join(local_path, "dflash"))
 
-        if self._mtp_train_enabled and hasattr(self.module, "save_mtp_checkpoint"):
-            import os
-
-            self.module.save_mtp_checkpoint(os.path.join(local_path, "mtp"))
+        # NOTE: the MTP head is intentionally NOT written to a standalone ``mtp/``
+        # directory. The native Qwen3.5 layout stores ``mtp.*`` *inside* the base
+        # safetensors, so the trained head is embedded into the single
+        # ``huggingface/`` checkpoint by the checkpoint manager (via the aux
+        # rename + collect_hf_expert_full_state EP gather), matching the input.
 
         torch.distributed.barrier()
         if self._is_offload_param:
@@ -1322,10 +1425,24 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         cu_seqlens = input_ids_nested.offsets()
         input_ids_flat = input_ids_nested.values()
 
+        # RL co-training packs a ``(B, resp_len)`` response_mask (prompt|response
+        # split) that build_rmpad_loss_mask expands to the packed layout. The SFT
+        # warm-up trainer (MultiTurnSFTDataset) instead carries a per-token
+        # ``loss_mask`` nested tensor that is already in the packed layout (1 on the
+        # supervised assistant tokens), so use it directly when present.
         response_mask = micro_batch.get("response_mask", None)
-        if response_mask is None:
-            raise RuntimeError("MTP requires 'response_mask' in the training micro-batch.")
-        loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+        if response_mask is not None:
+            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+        else:
+            loss_mask_nested = micro_batch.get("loss_mask", None)
+            if loss_mask_nested is None:
+                raise RuntimeError(
+                    "MTP requires 'response_mask' (RL co-training) or 'loss_mask' (SFT warm-up) "
+                    "in the training micro-batch."
+                )
+            loss_mask_flat = (
+                loss_mask_nested.values() if hasattr(loss_mask_nested, "values") else loss_mask_nested
+            ).reshape(-1).float()
 
         # Full (pre-SP-slice) packed (m)RoPE positions. Keep all grid rows so the
         # MTP attention matches the base / vLLM rotary; the MTP module strips the

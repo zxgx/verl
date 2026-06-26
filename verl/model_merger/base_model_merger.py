@@ -420,6 +420,13 @@ class BaseModelMerger(ABC):
         from verl.utils.checkpoint.fsdp_checkpoint_manager import remap_aux_module_state_dict_for_hf
 
         if has_mtp:
+            # A MoE MTP head stores its experts fused (``...experts.{gate_up,down}_proj``)
+            # but the input/HF layout is per-expert. Unfuse them here so the rename
+            # below keeps them (the remap drops fused-expert keys, expecting the
+            # complete per-expert form to be supplied -- which is what we do). The
+            # base model's own experts stay fused and are unfused by save_pretrained's
+            # @use_experts hook.
+            self._unfuse_drafter_moe_experts(state_dict)
             n = sum(1 for k in state_dict if k.startswith(_MTP_RUNTIME_PREFIX))
             print(
                 f"[model_merger] MTP head detected: re-keying {n} '{_MTP_RUNTIME_PREFIX}*' tensors to "
@@ -433,6 +440,40 @@ class BaseModelMerger(ABC):
             _hf_aux_rename_prefixes={_MTP_RUNTIME_PREFIX: _MTP_NATIVE_PREFIX},
         )
         return remap_aux_module_state_dict_for_hf(state_dict, shim)
+
+    @staticmethod
+    def _unfuse_drafter_moe_experts(state_dict: dict[str, torch.Tensor]) -> None:
+        """In-place: split fused MTP-head experts into the per-expert HF layout.
+
+        Mirrors ``verl.models.transformers.mtp.monkey_patch._unfuse_mtp_experts``
+        (and the inverse of ``builder._fuse_moe_expert_state_dict``):
+
+        * ``...experts.gate_up_proj`` ``(E, 2I, H)`` -> per-expert ``gate_proj`` /
+          ``up_proj`` ``(I, H)``;
+        * ``...experts.down_proj`` ``(E, H, I)`` -> per-expert ``down_proj`` ``(H, I)``.
+
+        Only the runtime drafter prefix (``mtp_module.*``) is touched; the fused
+        keys are removed and replaced by ``...experts.{e}.{proj}_proj.weight``.
+        """
+        fused_keys = [
+            k
+            for k in list(state_dict.keys())
+            if k.startswith(_MTP_RUNTIME_PREFIX)
+            and k.rsplit(".", 1)[-1] in ("gate_up_proj", "down_proj")
+            and k.endswith("experts." + k.rsplit(".", 1)[-1])
+        ]
+        for key in fused_keys:
+            fused = state_dict.pop(key)
+            prefix, leaf = key.rsplit(".", 1)
+            num_experts = fused.shape[0]
+            if leaf == "gate_up_proj":
+                half = fused.shape[1] // 2
+                for e in range(num_experts):
+                    state_dict[f"{prefix}.{e}.gate_proj.weight"] = fused[e, :half, :].contiguous()
+                    state_dict[f"{prefix}.{e}.up_proj.weight"] = fused[e, half:, :].contiguous()
+            elif leaf == "down_proj":
+                for e in range(num_experts):
+                    state_dict[f"{prefix}.{e}.down_proj.weight"] = fused[e].contiguous()
 
     def _surface_dflash_drafter_dir(self):
         """Copy the trainer-exported standalone DFlash drafter next to the merged model.

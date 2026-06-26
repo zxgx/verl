@@ -65,7 +65,12 @@ def _write_mtp_weights(dirpath: str, hf_config):
     """Save a real MTP-body state dict under ``mtp.*`` so warm-start succeeds."""
     from safetensors.torch import save_file
 
-    module, _ = build_mtp_module(MtpConfig(enable=True), hf_config, base_model_path=None, dtype=torch.float32)
+    module, _ = build_mtp_module(
+        MtpConfig(enable=True, enable_train=True, init_from_scratch=True),
+        hf_config,
+        base_model_path=None,
+        dtype=torch.float32,
+    )
     state = {MTP_WEIGHT_PREFIX + k: v.contiguous() for k, v in module.state_dict().items()}
     save_file(state, os.path.join(dirpath, "model.safetensors"))
 
@@ -111,10 +116,19 @@ def test_build_mtp_module_reports_warmstart(tmp_path):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
 
-    # No weights yet -> warm_started is False, but params/shapes still match the block.
-    module, warm = build_mtp_module(MtpConfig(enable=True), hf, base_model_path=str(ckpt), dtype=torch.float32)
+    # init_from_scratch -> random head, warm_started is False, shapes still match the block.
+    module, warm = build_mtp_module(
+        MtpConfig(enable=True, enable_train=True, init_from_scratch=True),
+        hf,
+        base_model_path=str(ckpt),
+        dtype=torch.float32,
+    )
     assert warm is False
     assert len(module.state_dict()) == 15
+
+    # Warm-start (not from scratch) with no native mtp.* in the target path is a hard error.
+    with pytest.raises(ValueError, match="No native mtp.* weights"):
+        build_mtp_module(MtpConfig(enable=True), hf, base_model_path=str(ckpt), dtype=torch.float32)
 
     _write_mtp_weights(str(ckpt), hf)
     _, warm = build_mtp_module(MtpConfig(enable=True), hf, base_model_path=str(ckpt), dtype=torch.float32)
@@ -136,8 +150,10 @@ def test_require_warmstart_raises_without_weights(tmp_path):
     hf = _text_config()
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
+    # A frozen rollout head warm-starts from the target mtp.* block; an empty target
+    # path (no init_from_scratch, which would require enable_train) is a hard error.
     cfg = MtpConfig(enable=True, enable_rollout=True, enable_train=False)
-    with pytest.raises(ValueError, match="frozen mode"):
+    with pytest.raises(ValueError, match="No native mtp.* weights"):
         _patch(_StubBase(), cfg, hf, str(ckpt), require_warmstart=True)
 
 
@@ -168,9 +184,11 @@ def test_frozen_head_freezes_and_emits_mtp_prefixed_weights(tmp_path):
 def test_trainable_head_keeps_grads_and_optimizer_group(tmp_path):
     hf = _text_config()
     ckpt = tmp_path / "ckpt"
-    ckpt.mkdir()  # no weights: training-from-scratch must NOT raise
+    ckpt.mkdir()  # no weights: training-from-scratch must NOT raise (init_from_scratch=True)
     base = _StubBase()
-    cfg = MtpConfig(enable=True, enable_rollout=True, enable_train=True, lr=1e-3, weight_decay=0.1)
+    cfg = MtpConfig(
+        enable=True, enable_rollout=True, enable_train=True, init_from_scratch=True, lr=1e-3, weight_decay=0.1
+    )
     _patch(base, cfg, hf, str(ckpt), require_warmstart=False)
 
     assert any(p.requires_grad for p in base.mtp_module.parameters())
@@ -186,7 +204,7 @@ def test_save_mtp_checkpoint_writes_prefixed_safetensors(tmp_path):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     base = _StubBase()
-    _patch(base, MtpConfig(enable=True, enable_train=True), hf, str(ckpt), require_warmstart=False)
+    _patch(base, MtpConfig(enable=True, enable_train=True, init_from_scratch=True), hf, str(ckpt), require_warmstart=False)
 
     out = tmp_path / "out"
     base.save_mtp_checkpoint(str(out))
@@ -205,7 +223,7 @@ def test_hf_export_rekeys_mtp_head_to_native_block(tmp_path):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     base = _StubBase()
-    _patch(base, MtpConfig(enable=True, enable_train=True), hf, str(ckpt), require_warmstart=False)
+    _patch(base, MtpConfig(enable=True, enable_train=True, init_from_scratch=True), hf, str(ckpt), require_warmstart=False)
 
     # The patch must declare the mtp_module. -> mtp. HF rename.
     assert base._hf_aux_rename_prefixes.get("mtp_module.") == MTP_WEIGHT_PREFIX
@@ -234,6 +252,37 @@ def test_hf_export_rekeys_mtp_head_to_native_block(tmp_path):
     assert out[f"{MTP_WEIGHT_PREFIX}fc.weight"].dtype == torch.bfloat16
     # Base weights pass through untouched.
     assert "model.layers.0.weight" in out and "lm_head.weight" in out
+
+
+def test_hf_export_drops_fused_expert_aux_keys():
+    """For a MoE MTP head the rank-0 full state dict only holds the EP-local
+    fused experts; ``remap`` must DROP those fused ``experts.{gate_up,down}_proj``
+    aux keys (the complete per-expert weights are injected separately by
+    ``collect_hf_expert_full_state``), while still renaming the non-expert head
+    params ``mtp_module.* -> mtp.*``."""
+    import types
+
+    from verl.utils.checkpoint.fsdp_checkpoint_manager import remap_aux_module_state_dict_for_hf
+
+    model = types.SimpleNamespace(
+        _aux_module_prefixes=("mtp_module.",),
+        _hf_aux_rename_prefixes={"mtp_module.": MTP_WEIGHT_PREFIX},
+    )
+    state_dict = {
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": torch.zeros(4, 8, 4),  # base fused, kept
+        "mtp_module.fc.weight": torch.zeros(4, 8),  # non-expert head -> renamed
+        "mtp_module.layers.0.mlp.experts.gate_up_proj": torch.zeros(4, 8, 4),  # fused aux -> dropped
+        "mtp_module.layers.0.mlp.experts.down_proj": torch.zeros(4, 4, 8),  # fused aux -> dropped
+    }
+    out = remap_aux_module_state_dict_for_hf(state_dict, model)
+
+    # Non-expert head renamed; base fused experts untouched (non-aux pass-through).
+    assert f"{MTP_WEIGHT_PREFIX}fc.weight" in out
+    assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in out
+    # Fused aux-expert keys are dropped (no runtime name, no renamed fused name).
+    assert not any(k.startswith("mtp_module.") for k in out)
+    assert not any(k.endswith("experts.gate_up_proj") and k.startswith(MTP_WEIGHT_PREFIX) for k in out)
+    assert not any(k.endswith("experts.down_proj") and k.startswith(MTP_WEIGHT_PREFIX) for k in out)
 
 
 def test_model_merger_reconciles_drafter_state_dict(tmp_path):
@@ -268,3 +317,77 @@ def test_model_merger_reconciles_drafter_state_dict(tmp_path):
     # Ordinary (non-drafter) checkpoints are returned unchanged.
     plain = {"model.embed_tokens.weight": torch.zeros(2, 2)}
     assert merger._reconcile_drafter_state_dict(plain) is plain
+
+
+def test_model_merger_unfuses_moe_drafter_experts():
+    """A MoE MTP head stores experts fused; the merger must unfuse them into the
+    per-expert ``mtp.*`` HF layout (the remap drops the fused keys)."""
+    import types
+
+    from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    merger.config = types.SimpleNamespace(local_dir=None, target_dir=None)
+
+    num_experts, inter, hidden = 4, 3, 5
+    gate_up = torch.randn(num_experts, 2 * inter, hidden, dtype=torch.float32)
+    down = torch.randn(num_experts, hidden, inter, dtype=torch.float32)
+    state_dict = {
+        "model.layers.0.weight": torch.zeros(4, 4, dtype=torch.bfloat16),  # sets ref dtype
+        "mtp_module.layers.0.mlp.experts.gate_up_proj": gate_up,
+        "mtp_module.layers.0.mlp.experts.down_proj": down,
+        "mtp_module.layers.0.mlp.gate.weight": torch.zeros(num_experts, hidden, dtype=torch.float32),
+    }
+    out = merger._reconcile_drafter_state_dict(state_dict)
+
+    # No fused expert keys survive; the router gate is renamed through.
+    assert not any(k.endswith(("gate_up_proj", "down_proj")) for k in out)
+    assert "mtp.layers.0.mlp.gate.weight" in out
+    base = "mtp.layers.0.mlp.experts"
+    for e in range(num_experts):
+        g = out[f"{base}.{e}.gate_proj.weight"]
+        u = out[f"{base}.{e}.up_proj.weight"]
+        d = out[f"{base}.{e}.down_proj.weight"]
+        assert g.shape == (inter, hidden) and u.shape == (inter, hidden) and d.shape == (hidden, inter)
+        # values match the corresponding slices of the fused tensors (cast to ref dtype)
+        torch.testing.assert_close(g, gate_up[e, :inter, :].to(torch.bfloat16))
+        torch.testing.assert_close(u, gate_up[e, inter:, :].to(torch.bfloat16))
+        torch.testing.assert_close(d, down[e].to(torch.bfloat16))
+
+
+def test_fsdp_merger_reconstructs_expert_parallel_param():
+    """``_merge_expert_parallel_param`` rebuilds the full fused expert stack from
+    EP- and FSDP-sharded local slices, covering ep_fsdp_size > 1 (experts both
+    EP-sliced on dim 0 and FSDP-sharded on dim 1)."""
+    import types
+
+    from torch.distributed._tensor import Shard
+
+    from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+
+    ep_size, ep_fsdp_size = 4, 2
+    world_size = ep_size * ep_fsdp_size
+    num_experts = 8  # -> e_local = 2
+    e_local = num_experts // ep_size
+    hidden, inter = 6, 4  # down_proj layout (E, hidden, inter); shard inner dim (1) = hidden
+
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    merger.model_config = types.SimpleNamespace(num_experts=num_experts)
+    assert merger._num_experts() == num_experts
+
+    full = torch.arange(num_experts * hidden * inter, dtype=torch.float32).reshape(num_experts, hidden, inter)
+
+    # Build per-rank local shards mirroring VeOmni's layout (para_outside=False):
+    #   rank g -> ep_rank = g % ep_size, ep_fsdp_rank = g // ep_size
+    #   expert slice [ep_rank*e_local : (ep_rank+1)*e_local], FSDP-sharded on dim 1.
+    local_shards = [None] * world_size
+    fsdp_chunks = hidden // ep_fsdp_size
+    for g in range(world_size):
+        ep_rank = g % ep_size
+        ep_fsdp_rank = g // ep_size
+        expert_slice = full[ep_rank * e_local : (ep_rank + 1) * e_local]
+        local_shards[g] = expert_slice[:, ep_fsdp_rank * fsdp_chunks : (ep_fsdp_rank + 1) * fsdp_chunks, :].contiguous()
+
+    merged = merger._merge_expert_parallel_param(local_shards, Shard(1), world_size)
+    assert merged.shape == full.shape
+    torch.testing.assert_close(merged, full)

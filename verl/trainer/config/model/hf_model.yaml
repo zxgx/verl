@@ -89,9 +89,11 @@ mtp:
   detach_encoder: False
   mtp_loss_scaling_factor: 0.1
 
-  # VeOmni / FSDP warm-start: directory of mtp.* weights. When null the head is
-  # warm-started from the base checkpoint's native mtp.* block.
-  draft_model_path: null
+  # Randomly initialize the MTP head (ignore the target checkpoint's mtp.* block)
+  # to SFT a fresh drafter from scratch. Only valid with enable_train=True. When
+  # False the head is warm-started from the target model path's mtp.* weights (a
+  # checkpoint missing that block is a hard error).
+  init_from_scratch: False
 
   # Draft-supervision objective (unified with DFlash): "ce" (hard-label cross
   # entropy, default), "kl", "tv" (distill the base next-token distribution) or
@@ -116,6 +118,11 @@ mtp:
   # Learning rate / weight decay for the dedicated MTP parameter group.
   lr: 6e-4
   weight_decay: 0.0
+
+  # Drafter-only SFT warm-up: with enable_train=True, freeze every base/target
+  # parameter so only the MTP head is optimized (set True for the SFT warm-up
+  # trainer, leave False for RL co-training where the base policy is updated).
+  freeze_base: False
 
   speculative_algorithm: EAGLE
   speculative_num_steps: 3

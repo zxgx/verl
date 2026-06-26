@@ -386,10 +386,10 @@ def _distill_forward_kwargs(device, draft, embed, lm_weight, loss_type, backend)
     )
 
 
-@pytest.mark.parametrize("loss_type", ["kl", "tv", "e2e_tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
 @pytest.mark.parametrize("backend", ["chunked", "torch"])
 def test_distillation_loss_forward_backward_cpu(loss_type, backend):
-    """KL/TV/e2e_tv losses produce a finite loss, the new metrics, and draft (not teacher) grads."""
+    """CE/KL/TV/e2e_tv losses produce a finite loss, the new metrics, and draft (not teacher) grads."""
     device = torch.device("cpu")
     draft, embed, lm_weight, _ = _build_modules(device)
     draft.train()
@@ -408,8 +408,29 @@ def test_distillation_loss_forward_backward_cpu(loss_type, backend):
     assert lm_weight.grad is None
 
 
+@pytest.mark.parametrize("backend", ["torch", "chunked"])
+def test_ce_loss_backend_matches_dense_native_cpu(backend):
+    """CE routed through the configurable ``loss_backend`` (torch / chunked) matches
+    the dense ``logits_fn`` cross-entropy fallback (``lm_head_weight=None``) -- i.e.
+    the backend switch is numerically faithful to native ``F.cross_entropy`` for CE.
+    Anchor selection is seeded, so both paths supervise the same positions."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.eval()
+
+    backend_kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, "ce", backend)
+    dense_kwargs = dict(backend_kwargs)
+    dense_kwargs["lm_head_weight"] = None  # forces the dense F.cross_entropy fallback
+    dense_kwargs["target_final_hidden"] = None
+
+    loss_dense, _ = dflash_train_forward(**dense_kwargs)
+    loss_backend, _ = dflash_train_forward(**backend_kwargs)
+    assert loss_dense is not None and loss_backend is not None
+    torch.testing.assert_close(loss_backend, loss_dense, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
-@pytest.mark.parametrize("loss_type", ["kl", "tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv"])
 def test_distillation_loss_triton_backend_gpu(loss_type):
     """End-to-end KL/TV through dflash_train_forward on the triton backend matches chunked."""
     device = torch.device("cuda")

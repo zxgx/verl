@@ -4,7 +4,6 @@ set -xeuo pipefail
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
-mtp_draft_path=${mtp_draft_path:-}
 usp_size=${usp_size:-2}
 nnodes=${nnodes:-1}
 
@@ -87,10 +86,6 @@ MTP_CONFIG="
     actor_rollout_ref.model.mtp.loss_backend=$mtp_loss_backend \
     actor_rollout_ref.model.mtp.method=mtp \
     actor_rollout_ref.model.mtp.num_speculative_tokens=$mtp_num_speculative_tokens"
-# Optional warm-start override (otherwise warm-start from the base checkpoint mtp.*).
-if [ -n "$mtp_draft_path" ]; then
-    MTP_CONFIG="$MTP_CONFIG actor_rollout_ref.model.mtp.draft_model_path=$mtp_draft_path"
-fi
 # Optional per-depth loss decay for multi-step MTP.
 if [ -n "$mtp_loss_decay_gamma" ]; then
     MTP_CONFIG="$MTP_CONFIG actor_rollout_ref.model.mtp.loss_decay_gamma=$mtp_loss_decay_gamma"

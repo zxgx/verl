@@ -179,6 +179,29 @@ def test_multistep_unroll_matches_manual(num_steps, gamma):
     assert 1.0 <= metrics["mtp/acceptance_length"] <= 1.0 + num_steps + 1e-6
 
 
+@pytest.mark.parametrize("backend", ["torch", "chunked"])
+@pytest.mark.parametrize("num_steps", [1, 3])
+def test_ce_loss_backend_matches_native(backend, num_steps):
+    """With an explicit ``lm_head_weight`` (the production wiring), CE flows through
+    the configurable ``loss_backend`` (torch / chunked) and stays numerically equal
+    to the native ``F.cross_entropy`` reference -- so the backend switch genuinely
+    takes effect for CE, not just KL/TV."""
+    torch.manual_seed(7)
+    mtp = _StubMTP()
+    embed_fn, logits_fn, lm_w = _frozen_embed_and_lm()
+    input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs()
+
+    loss, _ = mtp_train_forward(
+        mtp, input_ids, target_hidden, loss_mask, cu_seqlens, embed_fn, logits_fn,
+        num_steps=num_steps, loss_type="ce",
+        lm_head_weight=lm_w.detach(), loss_backend=backend, loss_chunk_size=8,
+    )
+    expected = _manual_ce_loss(
+        mtp, embed_fn, logits_fn, input_ids, target_hidden, loss_mask, cu_seqlens, num_steps
+    )
+    torch.testing.assert_close(loss, expected, rtol=1e-4, atol=1e-5)
+
+
 def test_multistep_chains_gradients_through_all_depths():
     """Every depth contributes gradient to the shared MTP params (deep supervision)."""
     torch.manual_seed(3)

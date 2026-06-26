@@ -396,6 +396,19 @@ actor_rollout_ref:
       enable_rollout: false
       detach_encoder: false
       mtp_loss_scaling_factor: 0.1
+      init_from_scratch: false
+      loss_type: ce
+      kl_direction: forward
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      loss_decay_gamma: null
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      freeze_base: false
       speculative_algorithm: EAGLE
       speculative_num_steps: 3
       speculative_eagle_topk: 1
@@ -416,6 +429,12 @@ actor_rollout_ref:
       max_grad_norm: 1.0
       lr: 0.0006
       weight_decay: 0.0
+      loss_type: ce
+      kl_direction: forward
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
       mask_token_id: null
       target_layer_ids: null
       method: dflash
@@ -611,6 +630,19 @@ critic:
       enable_rollout: false
       detach_encoder: false
       mtp_loss_scaling_factor: 0.1
+      init_from_scratch: false
+      loss_type: ce
+      kl_direction: forward
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      loss_decay_gamma: null
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      freeze_base: false
       speculative_algorithm: EAGLE
       speculative_num_steps: 3
       speculative_eagle_topk: 1
@@ -631,6 +663,12 @@ critic:
       max_grad_norm: 1.0
       lr: 0.0006
       weight_decay: 0.0
+      loss_type: ce
+      kl_direction: forward
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
       mask_token_id: null
       target_layer_ids: null
       method: dflash

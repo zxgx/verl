@@ -19,10 +19,11 @@ import logging
 import os
 
 import torch
+from torch import nn
 
 from verl.utils.fs import copy_to_local
 
-from .mtp_model import Qwen3_5MTPModule
+from .mtp_model import Qwen3_5MoeMTPModule, Qwen3_5MTPModule
 
 logger = logging.getLogger(__file__)
 
@@ -34,6 +35,62 @@ MTP_WEIGHT_PREFIX = "mtp."
 def get_text_config(hf_config):
     """Return the text sub-config that carries the MTP / attention hyper-params."""
     return getattr(hf_config, "text_config", hf_config)
+
+
+def is_moe_base(text_config) -> bool:
+    """Whether the base model is a Mixture-of-Experts variant.
+
+    A MoE base stores a *sparse* ``mtp.*`` block (per-expert ``experts.*`` +
+    ``gate`` router + ``shared_expert``), so the MTP head must use the
+    expert-parallel :class:`Qwen3_5MoeMTPModule` rather than the dense one.
+    """
+    model_type = str(getattr(text_config, "model_type", "")).lower()
+    num_experts = getattr(text_config, "num_experts", None)
+    return "moe" in model_type or bool(num_experts)
+
+
+def _fuse_moe_expert_state_dict(state: dict, num_experts: int) -> dict:
+    """Fuse per-expert HF MoE keys into VeOmni's 3D fused-expert layout.
+
+    The checkpoint stores experts as per-expert 2D weights::
+
+        layers.{l}.mlp.experts.{e}.gate_proj.weight   (I, H)
+        layers.{l}.mlp.experts.{e}.up_proj.weight     (I, H)
+        layers.{l}.mlp.experts.{e}.down_proj.weight   (H, I)
+
+    VeOmni's ``Qwen3_5MoeExperts`` instead holds two stacked 3D parameters::
+
+        layers.{l}.mlp.experts.gate_up_proj   (E, 2I, H)   # [gate; up] on dim 1
+        layers.{l}.mlp.experts.down_proj      (E, H, I)
+
+    (``gate_up_proj`` rows ``[0:I]`` are gate, ``[I:2I]`` are up, matching the
+    ``.chunk(2)`` in the experts forward.) All non-expert keys pass through.
+    """
+    import re
+
+    pat = re.compile(r"^(layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+    # group[prefix][proj] = list indexed by expert id
+    grouped: dict[str, dict[str, list]] = {}
+    fused: dict = {}
+    for key, tensor in state.items():
+        m = pat.match(key)
+        if m is None:
+            fused[key] = tensor
+            continue
+        prefix, eid, proj = m.group(1), int(m.group(2)), m.group(3)
+        slot = grouped.setdefault(prefix, {"gate_proj": [None] * num_experts, "up_proj": [None] * num_experts, "down_proj": [None] * num_experts})
+        slot[proj][eid] = tensor
+
+    for prefix, projs in grouped.items():
+        for proj_name, mats in projs.items():
+            missing = [i for i, t in enumerate(mats) if t is None]
+            if missing:
+                raise ValueError(f"MoE warm-start: {prefix}.{proj_name} missing experts {missing[:8]}... ({len(missing)} total).")
+        gate = torch.stack(projs["gate_proj"], dim=0)  # (E, I, H)
+        up = torch.stack(projs["up_proj"], dim=0)  # (E, I, H)
+        fused[f"{prefix}.gate_up_proj"] = torch.cat([gate, up], dim=1)  # (E, 2I, H)
+        fused[f"{prefix}.down_proj"] = torch.stack(projs["down_proj"], dim=0)  # (E, H, I)
+    return fused
 
 
 def _find_weight_files(local_dir: str) -> list[str]:
@@ -88,22 +145,31 @@ def build_mtp_module(
     hf_config,
     base_model_path: str,
     dtype: torch.dtype = torch.float32,
-) -> tuple[Qwen3_5MTPModule, bool]:
+    moe_block_cls=None,
+) -> tuple[nn.Module, bool]:
     """Construct (and warm-start) the trainable MTP module.
 
     Args:
         mtp_config: a :class:`verl.workers.config.model.MtpConfig`.
         hf_config: the base model HF config (may nest a ``text_config``).
-        base_model_path: local path to the base checkpoint (holds the native
-            ``mtp.*`` weights used for warm-start when no explicit
-            ``draft_model_path`` is set).
+        base_model_path: local path to the target/base checkpoint, which holds the
+            native ``mtp.*`` weights used to warm-start the head (unless
+            ``init_from_scratch`` is set).
         dtype: dtype for the trainable parameters.
+        moe_block_cls: the sparse-MoE block class to use for the MoE MTP layer
+            MLP (e.g. VeOmni's patched ``Qwen3_5MoeSparseMoeBlock``). Required
+            for MoE bases; ignored for dense bases. Injecting the *exact* class
+            the base policy uses keeps the MTP experts on the same fused MoE
+            kernel + EP path.
 
     Returns:
-        ``(module, warm_started)``. ``warm_started`` is ``False`` when no real
-        MTP weights were found (module is randomly initialized).
+        ``(module, warm_started)``. ``warm_started`` is ``False`` only when
+        ``mtp_config.init_from_scratch`` forces a random init; otherwise the head
+        is warm-started from the target checkpoint's ``mtp.*`` block (and a
+        missing block raises ``ValueError``), so ``warm_started`` is ``True``.
     """
     text_config = get_text_config(hf_config)
+    is_moe = is_moe_base(text_config)
     num_mtp_layers = getattr(text_config, "mtp_num_hidden_layers", 0) or 0
     if num_mtp_layers <= 0:
         raise ValueError(
@@ -118,26 +184,43 @@ def build_mtp_module(
             num_mtp_layers,
         )
 
-    module = Qwen3_5MTPModule(text_config).to(dtype)
+    if is_moe:
+        if moe_block_cls is None:
+            raise ValueError(
+                "MoE MTP head requires a sparse-MoE block class (moe_block_cls), but none was "
+                "provided. The monkey-patch should pass the base policy's Qwen3_5MoeSparseMoeBlock."
+            )
+        module = Qwen3_5MoeMTPModule(text_config, moe_block_cls).to(dtype)
+    else:
+        module = Qwen3_5MTPModule(text_config).to(dtype)
 
-    weights_dir = mtp_config.draft_model_path or base_model_path
-    warm_started = False
-    if weights_dir is not None:
-        local = copy_to_local(weights_dir)
-        if os.path.isdir(local):
-            state = _load_mtp_state_dict(local)
-            if state:
-                missing, unexpected = module.load_state_dict(
-                    {k: v.to(dtype) for k, v in state.items()}, strict=False
-                )
-                warm_started = True
-                logger.info(
-                    "MTP warm-start from %s: %d tensors loaded, %d missing, %d unexpected.",
-                    weights_dir,
-                    len(state),
-                    len(missing),
-                    len(unexpected),
-                )
-    if not warm_started:
-        logger.info("MTP module initialized from scratch (no warm-start weights found).")
-    return module, warm_started
+    # Train-from-scratch: skip warm-start and randomly (re)initialize the head
+    # (HF-style normal init), ignoring the target checkpoint's native mtp.* block.
+    if getattr(mtp_config, "init_from_scratch", False):
+        module.init_weights()
+        logger.info("MTP module randomly initialized from scratch (mtp.init_from_scratch=True).")
+        return module, False
+
+    # Warm-start: the native mtp.* block always ships inside the target model
+    # checkpoint, so it is the single source of warm-start weights. A missing
+    # mtp.* block is a hard error (set mtp.init_from_scratch=True to train fresh).
+    local = copy_to_local(base_model_path) if base_model_path else None
+    state = _load_mtp_state_dict(local) if local and os.path.isdir(local) else {}
+    if is_moe and state:
+        state = _fuse_moe_expert_state_dict(state, int(getattr(text_config, "num_experts", 0)))
+    if not state:
+        raise ValueError(
+            f"No native mtp.* weights found in the target model path {base_model_path!r}. The MTP head is "
+            "warm-started from the target checkpoint's mtp.* block, so its safetensors must contain mtp.* "
+            "tensors. Point model.path at a checkpoint that includes the MTP block, or set "
+            "model.mtp.init_from_scratch=True to train a fresh head from scratch."
+        )
+    missing, unexpected = module.load_state_dict({k: v.to(dtype) for k, v in state.items()}, strict=False)
+    logger.info(
+        "MTP warm-start from %s: %d tensors loaded, %d missing, %d unexpected.",
+        base_model_path,
+        len(state),
+        len(missing),
+        len(unexpected),
+    )
+    return module, True

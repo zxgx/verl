@@ -47,6 +47,45 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_SFT_LOGGING_LEVEL", "WARN"))
 
 
+def _reduce_engine_metrics(metrics: dict) -> dict:
+    """Reduce engine metric values to JSON-serializable scalars.
+
+    The engine emits auxiliary-head metrics (MTP / DFlash drafter) as
+    ``verl.utils.metric.Metric`` objects, which become a list of ``Metric``
+    (one per DP rank) after ``_postprocess_output``'s DP all-gather. Collapse
+    them to floats for logging: reduce each rank's ``Metric`` over its
+    micro-batches (``aggregate``), then reduce across ranks (mean for
+    MEAN/SUM — matching the FSDP mean-over-DP gradient and ``aggregate_dp`` —
+    min/max otherwise). Unlike ``Metric.aggregate_dp`` this tolerates uneven
+    per-rank micro-batch counts (dynamic batching / drafter micro-batches that
+    contribute no supervised tokens), which would otherwise raise. Lone
+    ``Metric`` values are aggregated directly; non-``Metric`` values pass
+    through untouched.
+    """
+    import numpy as np
+
+    from verl.utils.metric import AggregationType, Metric
+
+    def _reduce_metric_list(metric_list: list[Metric]):
+        per_rank = [m.aggregate() for m in metric_list]
+        agg = metric_list[0].aggregation
+        if agg in (AggregationType.MEAN, AggregationType.SUM):
+            return float(np.mean(per_rank))
+        if agg == AggregationType.MIN:
+            return float(np.min(per_rank))
+        return float(np.max(per_rank))
+
+    reduced = {}
+    for key, val in metrics.items():
+        if isinstance(val, Metric):
+            reduced[key] = val.aggregate()
+        elif isinstance(val, list) and len(val) > 0 and isinstance(val[0], Metric):
+            reduced[key] = _reduce_metric_list(val)
+        else:
+            reduced[key] = val
+    return reduced
+
+
 class SFTTrainer:
     def __init__(
         self,
@@ -390,6 +429,14 @@ class SFTTrainer:
                 if self.engine.is_mp_src_rank_with_outputs():
                     metrics = tu.get(output, "metrics")
 
+                    # Auxiliary-head losses (e.g. the MTP / DFlash drafter) are emitted
+                    # as ``Metric`` objects under ``actor/*`` keys and survive the DP
+                    # all-gather as (lists of) ``Metric``. The RL path reduces them in
+                    # ``update_actor``; the SFT trainer calls ``train_batch`` directly,
+                    # so reduce them to plain floats here before logging (otherwise
+                    # wandb fails: "Object of type Metric is not JSON serializable").
+                    metrics = _reduce_engine_metrics(metrics)
+
                     # TODO: we can actual accumulate metrics for N steps and perform aggregate metrics
                     for k in ["loss", "grad_norm", "lr", "mfu"]:
                         if k in metrics.keys():
@@ -445,6 +492,33 @@ class SFTTrainer:
                     return
 
 
+def _maybe_wait_for_debugger():
+    """Optionally start a ``debugpy`` server and block until a client attaches.
+
+    Enabled by exporting ``VERL_DEBUGPY=1`` before launching. Under ``torchrun``
+    only the rank in ``VERL_DEBUGPY_RANK`` (default 0) opens the listen socket so
+    the workers don't fight over the same port. Attach from Cursor/VS Code with a
+    "Python: Remote Attach" config pointing at ``VERL_DEBUGPY_HOST``/``..._PORT``
+    (defaults ``0.0.0.0``/``5678``).
+    """
+    if os.getenv("VERL_DEBUGPY", "0").lower() not in ("1", "true", "yes"):
+        return
+
+    rank = int(os.getenv("RANK", "0"))
+    debug_rank = int(os.getenv("VERL_DEBUGPY_RANK", "0"))
+    if rank != debug_rank:
+        return
+
+    import debugpy
+
+    host = os.getenv("VERL_DEBUGPY_HOST", "0.0.0.0")
+    port = int(os.getenv("VERL_DEBUGPY_PORT", "5678"))
+    debugpy.listen((host, port))
+    print(f"[debugpy] rank {rank} waiting for debugger to attach on {host}:{port} ...", flush=True)
+    debugpy.wait_for_client()
+    print(f"[debugpy] debugger attached on rank {rank}", flush=True)
+
+
 def run_sft(config):
     from verl.utils.distributed import initialize_global_process_group
 
@@ -456,6 +530,8 @@ def run_sft(config):
 
 @hydra.main(config_path="config", config_name="sft_trainer_engine", version_base=None)
 def main(config):
+    # Optionally pause for a debugger to attach before any heavy initialization.
+    _maybe_wait_for_debugger()
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     run_sft(config)

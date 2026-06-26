@@ -16,10 +16,10 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Optional
 
-import numpy as np
 import torch
-from torch.distributed._tensor import Placement, Shard
+from torch.distributed._tensor import Placement
 
 try:
     # for torch 2.5+
@@ -93,42 +93,6 @@ class FSDPModelMerger(BaseModelMerger):
             weights_only=False,
         )
 
-    def _extract_device_mesh_info(self, state_dict: dict, world_size: int) -> tuple[np.ndarray, tuple[str, ...]]:
-        """
-        Retrieves sharding information (device_mesh, mesh_dim_names) from a DTensor in the state_dict.
-        If no DTensor is found, infers a simple FSDP mesh based on world_size.
-        """
-        pivot_key = sorted(list(state_dict.keys()))[0]
-        weight = state_dict[pivot_key]
-
-        if isinstance(weight, DTensor):
-            # get sharding info
-            device_mesh = weight.device_mesh
-            mesh = device_mesh.mesh
-            mesh_dim_names = device_mesh.mesh_dim_names
-        else:
-            # for non-DTensor
-            mesh = np.array([world_size], dtype=np.int64)
-            mesh_dim_names = ("fsdp",)
-
-        return mesh, mesh_dim_names
-
-    def _calculate_shard_configuration(
-        self, mesh: np.ndarray, mesh_dim_names: tuple[str, ...]
-    ) -> tuple[int, tuple[int, ...]]:
-        """Calculates the total number of shards and the shape of the device mesh."""
-        assert mesh_dim_names in (("fsdp",), ("ddp", "fsdp")), f"Unsupported mesh_dim_names {mesh_dim_names}"
-
-        if "tp" in mesh_dim_names:
-            # TODO: "tp" is not supported yet due to the above assert
-            total_shards = mesh.shape[-1] * mesh.shape[-2]
-            mesh_shape = (mesh.shape[-2], mesh.shape[-1])
-        else:
-            total_shards = mesh.shape[-1]
-            mesh_shape = (mesh.shape[-1],)
-
-        return total_shards, mesh_shape
-
     def _merge_by_placement(self, tensors: list[torch.Tensor], placement: Placement) -> torch.Tensor:
         """Merges a list of tensors based on their DTensor placement"""
         if placement.is_replicate():
@@ -140,10 +104,73 @@ class FSDPModelMerger(BaseModelMerger):
 
         raise NotImplementedError(f"Unsupported placement: {placement}")
 
-    def _load_and_merge_state_dicts(
-        self, world_size: int, total_shards: int, mesh_shape: tuple[int, ...], mesh_dim_names: tuple[str, ...]
-    ) -> dict[str, torch.Tensor]:
-        model_state_dict_lst = [None] * total_shards
+    @staticmethod
+    def _is_expert_parallel_dim(mesh_dim_names: Optional[tuple[str, ...]]) -> bool:
+        """True if a DTensor lives on the expert-parallel (``ep``/``ep_fsdp``) mesh.
+
+        VeOmni shards MoE experts on a standalone ExtraParallel mesh that is
+        *separate* from the main FSDP/SP mesh: experts are EP-sliced along the
+        expert dim (dim 0) onto the ``ep`` mesh and then FSDP-sharded on the
+        ``ep_fsdp`` sub-mesh. Crucially the EP slice is baked into each rank's
+        local tensor and the *EP dimension is not recorded in the saved DTensor
+        mesh* -- the device mesh only names ``ep_fsdp``. So these params need a
+        dedicated reconstruction (the regular FSDP concat would only recover one
+        EP group's expert slice).
+        """
+        return bool(mesh_dim_names) and any("ep" in name for name in mesh_dim_names)
+
+    def _num_experts(self) -> Optional[int]:
+        """Total expert count from the HF (text) config, used to derive ep_size."""
+        cfg = self.model_config
+        text_cfg = getattr(cfg, "text_config", None) or cfg
+        for attr in ("num_experts", "n_routed_experts", "num_local_experts", "moe_num_experts"):
+            val = getattr(text_cfg, attr, None) or getattr(cfg, attr, None)
+            if val:
+                return int(val)
+        return None
+
+    def _merge_expert_parallel_param(
+        self, local_shards: list[torch.Tensor], placement: Placement, world_size: int
+    ) -> torch.Tensor:
+        """Reconstruct a full fused-expert tensor from EP + FSDP sharded local shards.
+
+        Each ``local_shards[g]`` is rank ``g``'s slice: ``(E_local, ...)`` experts,
+        further FSDP-sharded along ``placement.dim`` over the ``ep_fsdp`` sub-mesh.
+        VeOmni lays out the ``(ep, ep_fsdp)`` mesh with EP as the *outer-most* group
+        of the FSDP-inner convention (``para_outside=False``), i.e. global rank
+        ``g`` maps to ``ep_rank = g % ep_size`` and ``ep_fsdp_rank = g // ep_size``
+        (see ``veomni.distributed.parallel_state.init_para_mesh_matrix``). We first
+        gather the ``ep_fsdp`` shards within each EP group along ``placement.dim``,
+        then concatenate the EP groups along the expert dim (dim 0), recovering the
+        full ``(E, ...)`` fused expert tensor in expert-id order.
+        """
+        num_experts = self._num_experts()
+        e_local = local_shards[0].shape[0]
+        if not num_experts:
+            raise ValueError(
+                "Could not determine the model's total expert count from its config; cannot reconstruct "
+                "expert-parallel checkpoints. Ensure the checkpoint's huggingface/ config exposes 'num_experts'."
+            )
+        assert num_experts % e_local == 0, (
+            f"num_experts={num_experts} not divisible by per-rank expert count {e_local}"
+        )
+        ep_size = num_experts // e_local
+        assert world_size % ep_size == 0, f"world_size={world_size} not divisible by ep_size={ep_size}"
+        ep_fsdp_size = world_size // ep_size
+
+        shard_dim = placement.dim if placement.is_shard() else None
+        ep_group_tensors = []
+        for ep_rank in range(ep_size):
+            # ranks sharing this EP group, ordered by ep_fsdp_rank (para_outside=False)
+            fsdp_shards = [local_shards[fsdp_rank * ep_size + ep_rank] for fsdp_rank in range(ep_fsdp_size)]
+            if ep_fsdp_size == 1 or shard_dim is None:
+                ep_group_tensors.append(fsdp_shards[0])
+            else:
+                ep_group_tensors.append(torch.cat(fsdp_shards, dim=shard_dim))
+        return torch.cat(ep_group_tensors, dim=0).contiguous()
+
+    def _load_and_merge_state_dicts(self, world_size: int) -> dict[str, torch.Tensor]:
+        model_state_dict_lst = [None] * world_size
 
         def process_one_shard(rank: int, model_state_dict_lst: list):
             model_path = Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt"
@@ -152,68 +179,50 @@ class FSDPModelMerger(BaseModelMerger):
             return state_dict
 
         with ThreadPoolExecutor(max_workers=min(32, os.cpu_count())) as executor:
-            futures = [executor.submit(process_one_shard, rank, model_state_dict_lst) for rank in range(total_shards)]
-            for future in tqdm(futures, desc=f"Loading {total_shards} FSDP shards", total=total_shards):
+            futures = [executor.submit(process_one_shard, rank, model_state_dict_lst) for rank in range(world_size)]
+            for future in tqdm(futures, desc=f"Loading {world_size} FSDP shards", total=world_size):
                 future.result()
 
-        # Merge state dicts from all shards
         state_dict = {}
-        param_placements: dict[str, list] = {}
+        for key in sorted(model_state_dict_lst[0].keys()):
+            shards = [model_state_dict_lst[rank][key] for rank in range(world_size)]
+            pivot = shards[0]
+            if not isinstance(pivot, DTensor):
+                # replicated (non-sharded) parameter / buffer
+                state_dict[key] = pivot
+                continue
 
-        for key in set(model_state_dict_lst[0].keys()):
-            state_dict[key] = []
-            for model_state_shard in model_state_dict_lst:
-                # add tensor shard in order of rank to state_dict[key]
-                tensor = model_state_shard.pop(key)
-                if isinstance(tensor, DTensor):
-                    state_dict[key].append(tensor._local_tensor.bfloat16())
+            placements = tuple(pivot.placements)
+            mesh_dim_names = pivot.device_mesh.mesh_dim_names
+            # Preserve the stored dtype (VeOmni MoE/EP checkpoints keep params in
+            # fp32); the save-time hf_model export does the same, so this matches
+            # it exactly rather than silently down-casting to bf16.
+            locals_ = [s._local_tensor for s in shards]
 
-                    placements = tuple(tensor.placements)
-                    # replicated placement at dp dimension can be discarded
-                    if mesh_dim_names[0] in ("dp", "ddp"):
-                        placements = placements[1:]
-
-                    if key not in param_placements:
-                        param_placements[key] = placements
-                    else:
-                        assert param_placements[key] == placements
-                else:
-                    state_dict[key].append(tensor.bfloat16())
+            if self._is_expert_parallel_dim(mesh_dim_names):
+                # MoE experts on the standalone EP mesh -- EP-gather + FSDP-gather.
+                assert len(placements) == 1, f"Unexpected EP placements {placements} for {key}"
+                state_dict[key] = self._merge_expert_parallel_param(locals_, placements[0], world_size)
+            elif len(placements) == 1:
+                # Regular FSDP (optionally + SP, which is folded into the FSDP mesh
+                # so every rank holds a shard): concat along the shard dim in rank
+                # order. Replicated params collapse to a single copy.
+                state_dict[key] = self._merge_by_placement(locals_, placements[0])
+            else:
+                raise NotImplementedError(
+                    f"Multi-dimensional sharding (placements {placements} on mesh {mesh_dim_names}) is not "
+                    f"supported by this merger for key {key!r}. HSDP (ddp+fsdp) / TP checkpoints should be "
+                    "merged with scripts/legacy_model_merger.py."
+                )
 
         del model_state_dict_lst
-
-        # Merge tensors
-        for key in sorted(state_dict):
-            if not isinstance(state_dict[key], list):
-                print(f"No need to merge key {key}")
-                continue
-            if key in param_placements:
-                # merge shards
-                placements: tuple[Shard] = param_placements[key]
-                if len(mesh_shape) == 1:
-                    # 1-D list, FSDP without TP
-                    assert len(placements) == 1
-                    shards = state_dict[key]
-                    state_dict[key] = self._merge_by_placement(shards, placements[0])
-                else:
-                    # 2-D list, FSDP + TP
-                    raise NotImplementedError("FSDP + TP is not supported yet")
-            else:
-                state_dict[key] = torch.cat(state_dict[key], dim=0)
-
         return state_dict
 
     def merge_and_save(self):
         world_size = self._get_world_size()
-        rank_zero_state_dict = self._load_rank_zero_state_dict(world_size)
+        print(f"Merging {world_size} FSDP shards (per-key DTensor reconstruction, EP-aware)")
 
-        mesh, mesh_dim_names = self._extract_device_mesh_info(rank_zero_state_dict, world_size)
-        print(f"Got device mesh {mesh}, mesh_dim_names {mesh_dim_names}")
-
-        total_shards, mesh_shape = self._calculate_shard_configuration(mesh, mesh_dim_names)
-        print(f"Processing model shards with {total_shards} {mesh_shape} in total")
-
-        merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
+        merged_state_dict = self._load_and_merge_state_dicts(world_size)
 
         if self.config.operation == "test":
             if not self.config.test_hf_dir:
