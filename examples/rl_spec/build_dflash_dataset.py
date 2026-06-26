@@ -14,9 +14,11 @@
 # loss_mask=1 iff role == "assistant" (assistant content is always AI generated:
 # either by the source dataset's teacher model, or by the regeneration server).
 import argparse
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from datasets import Dataset, concatenate_datasets, load_from_disk
 from openai import OpenAI
@@ -32,6 +34,171 @@ NEMOTRON_KEPT_SPLITS = ["math", "code", "stem", "chat"]
 NEMOTRON_SAMPLE_SIZE = 780_000
 CODEALPACA_SAMPLE_SIZE = 20_000
 PARQUET_SHARD_SIZE = 50_000
+
+# OpenAI chat.completions.create first-class params we forward as-is.
+_CREATE_API_PARAMS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "presence_penalty",
+        "frequency_penalty",
+        "stop",
+        "seed",
+        "n",
+        "logprobs",
+        "logit_bias",
+        "response_format",
+        "tool_choice",
+        "tools",
+    }
+)
+
+# vLLM/SGLang extensions that must ride in extra_body.
+_EXTRA_BODY_PARAMS = frozenset(
+    {
+        "top_k",
+        "min_p",
+        "repetition_penalty",
+        "length_penalty",
+        "chat_template_kwargs",
+        "include_stop_str_in_output",
+        "ignore_eos",
+        "min_tokens",
+        "skip_special_tokens",
+        "spaces_between_special_tokens",
+        "truncate_prompt_tokens",
+        "guided_json",
+        "guided_regex",
+        "guided_choice",
+        "guided_grammar",
+        "guided_decoding_backend",
+    }
+)
+
+# Script-only keys accepted in --regen-generation-config JSON.
+_SCRIPT_ONLY_PARAMS = frozenset({"enable_thinking"})
+
+_PARAM_TYPES: Dict[str, Union[type, Tuple[type, ...]]] = {
+    "temperature": (int, float),
+    "top_p": (int, float),
+    "top_k": int,
+    "min_p": (int, float),
+    "max_tokens": int,
+    "presence_penalty": (int, float),
+    "frequency_penalty": (int, float),
+    "repetition_penalty": (int, float),
+    "length_penalty": (int, float),
+    "seed": int,
+    "n": int,
+    "logprobs": int,
+    "min_tokens": int,
+    "truncate_prompt_tokens": int,
+    "enable_thinking": bool,
+    "chat_template_kwargs": dict,
+    "logit_bias": dict,
+    "response_format": dict,
+    "tool_choice": (str, dict),
+    "tools": list,
+    "stop": (str, list),
+    "include_stop_str_in_output": bool,
+    "ignore_eos": bool,
+    "skip_special_tokens": bool,
+    "spaces_between_special_tokens": bool,
+    "guided_json": (str, dict),
+    "guided_regex": str,
+    "guided_choice": list,
+    "guided_grammar": str,
+    "guided_decoding_backend": str,
+}
+
+
+@dataclass
+class RegenGenerationConfig:
+    """Parsed regeneration request knobs.
+
+    Only keys explicitly present in --regen-generation-config are populated.
+    When the CLI flag is omitted entirely, both dicts stay empty so the server
+    falls back to its own generation_config defaults.
+    """
+
+    create_kwargs: Dict[str, Any] = field(default_factory=dict)
+    extra_body: Dict[str, Any] = field(default_factory=dict)
+    enable_thinking: bool = False
+
+
+def _validate_param(key: str, value: Any) -> Any:
+    expected = _PARAM_TYPES.get(key)
+    if expected is None:
+        return value
+    if not isinstance(value, expected):
+        type_name = (
+            expected.__name__
+            if isinstance(expected, type)
+            else " or ".join(t.__name__ for t in expected)
+        )
+        raise ValueError(
+            f"Invalid type for '{key}' in --regen-generation-config: "
+            f"expected {type_name}, got {type(value).__name__}"
+        )
+    if key == "chat_template_kwargs":
+        enable_thinking = value.get("enable_thinking")
+        if enable_thinking is not None and not isinstance(enable_thinking, bool):
+            raise ValueError(
+                "chat_template_kwargs.enable_thinking must be a boolean"
+            )
+    return value
+
+
+def parse_regen_generation_config(raw: Optional[str]) -> RegenGenerationConfig:
+    if raw is None or not raw.strip():
+        return RegenGenerationConfig()
+
+    try:
+        config = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Invalid JSON for --regen-generation-config: {e}"
+        ) from e
+
+    if not isinstance(config, dict):
+        raise ValueError("--regen-generation-config must be a JSON object")
+
+    allowed = _CREATE_API_PARAMS | _EXTRA_BODY_PARAMS | _SCRIPT_ONLY_PARAMS
+    unknown = sorted(set(config) - allowed)
+    if unknown:
+        raise ValueError(
+            "Unknown keys in --regen-generation-config: "
+            f"{unknown}. Allowed keys: {sorted(allowed)}"
+        )
+
+    create_kwargs = {
+        key: _validate_param(key, config[key])
+        for key in _CREATE_API_PARAMS
+        if key in config
+    }
+    extra_body = {
+        key: _validate_param(key, config[key])
+        for key in _EXTRA_BODY_PARAMS
+        if key in config
+    }
+
+    enable_thinking = config.get("enable_thinking")
+    if enable_thinking is not None:
+        extra_body.setdefault("chat_template_kwargs", {})[
+            "enable_thinking"
+        ] = enable_thinking
+        resolved_enable_thinking = enable_thinking
+    else:
+        chat_kwargs = extra_body.get("chat_template_kwargs", {})
+        nested = chat_kwargs.get("enable_thinking")
+        resolved_enable_thinking = bool(nested) if nested is not None else False
+
+    return RegenGenerationConfig(
+        create_kwargs=create_kwargs,
+        extra_body=extra_body,
+        enable_thinking=resolved_enable_thinking,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,17 +223,17 @@ def parse_args() -> argparse.Namespace:
         help="Model name to send to the regen endpoint. If omitted, auto-detect "
         "from /v1/models.",
     )
-    parser.add_argument("--regen_temperature", type=float, default=0.6)
-    parser.add_argument("--regen_top_p", type=float, default=0.95)
-    parser.add_argument("--regen_top_k", type=int, default=20)
-    parser.add_argument("--regen_min_p", type=float, default=0.0)
-    parser.add_argument("--regen_max_tokens", type=int, default=4096)
     parser.add_argument(
-        "--enable_thinking",
-        action="store_true",
-        help="If set, keep the reasoning trace wrapped in <think>...</think> in "
-        "the regenerated assistant content. If unset, inject the /no_think soft "
-        "switch and strip any reasoning, keeping only the final message.",
+        "--regen-generation-config",
+        type=parse_regen_generation_config,
+        default=None,
+        help="JSON object of regeneration sampling params. Only the keys you set "
+        "are forwarded to the server; omit this flag to let the server use its "
+        "model generation_config defaults. Example: "
+        '\'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, '
+        '"max_tokens": 4096, "enable_thinking": true}\'. '
+        "Non-OpenAI fields (top_k, min_p, chat_template_kwargs, ...) are sent "
+        "via extra_body.",
     )
     parser.add_argument(
         "--regen_concurrency",
@@ -265,25 +432,25 @@ def build_nemotron(args: argparse.Namespace) -> Dataset:
 # ----------------------------------------------------------------------------
 # Optional regeneration via an OpenAI-compatible server
 # ----------------------------------------------------------------------------
-def build_regen_extra_body(
-    enable_thinking: bool, top_k: int = 20, min_p: float = 0.0
+def _build_chat_completion_kwargs(
+    model: str,
+    messages: List[Dict[str, str]],
+    regen_config: RegenGenerationConfig,
 ) -> Dict[str, Any]:
-    """Build the ``extra_body`` payload for the regen request.
+    """Assemble kwargs for client.chat.completions.create.
 
-    Carries two kinds of non-standard fields that the OpenAI Python client does
-    not expose as first-class arguments:
-
-    * ``chat_template_kwargs.enable_thinking`` - reasoning models (e.g. Qwen3)
-      only emit their ``<think>`` trace when the chat template is rendered with
-      ``enable_thinking=True``. A no-op for models/servers that ignore it.
-    * ``top_k`` / ``min_p`` - sampling knobs supported by SGLang/vLLM but absent
-      from the OpenAI schema, so they must be passed via ``extra_body``.
+    Only explicitly configured sampling params are included so the server can
+    apply its own generation_config defaults for anything omitted.
     """
-    return {
-        "chat_template_kwargs": {"enable_thinking": enable_thinking},
-        "top_k": top_k,
-        "min_p": min_p,
+    kwargs: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        **regen_config.create_kwargs,
     }
+    if regen_config.extra_body:
+        kwargs["extra_body"] = regen_config.extra_body
+    return kwargs
 
 
 # Reasoning parsers across OpenAI-compatible servers disagree on the field
@@ -326,11 +493,7 @@ def _regen_one(
     client: OpenAI,
     model: str,
     sample: Dict[str, Any],
-    temperature: float,
-    top_p: float,
-    max_tokens: int,
-    extra_body: Optional[Dict[str, Any]] = None,
-    enable_thinking: bool = False,
+    regen_config: RegenGenerationConfig,
 ) -> Dict[str, Any]:
     """Sequentially regenerate every assistant turn in a single sample.
 
@@ -353,16 +516,10 @@ def _regen_one(
 
         try:
             resp = client.chat.completions.create(
-                model=model,
-                messages=history,
-                temperature=temperature,
-                top_p=top_p,
-                max_tokens=max_tokens,
-                stream=False,
-                extra_body=extra_body or {},
+                **_build_chat_completion_kwargs(model, history, regen_config)
             )
             new_content = _assemble_message_content(
-                resp.choices[0].message, enable_thinking
+                resp.choices[0].message, regen_config.enable_thinking
             )
         except Exception as e:
             # Fall back to the original assistant content on transient errors,
@@ -407,17 +564,27 @@ def regenerate_assistant_content(
     else:
         model = args.regen_model
 
-    extra_body = build_regen_extra_body(
-        args.enable_thinking, args.regen_top_k, args.regen_min_p
+    regen_config: RegenGenerationConfig = args.regen_generation_config
+    if regen_config is None:
+        regen_config = RegenGenerationConfig()
+    print(
+        "Regeneration config: "
+        f"create_kwargs={regen_config.create_kwargs or '{}'}, "
+        f"extra_body={regen_config.extra_body or '{}'}, "
+        f"enable_thinking={regen_config.enable_thinking}"
     )
 
     # Smoke-test the endpoint before launching the full job.
+    smoke_config = RegenGenerationConfig(
+        create_kwargs=dict(regen_config.create_kwargs),
+        extra_body=dict(regen_config.extra_body),
+        enable_thinking=regen_config.enable_thinking,
+    )
+    smoke_config.create_kwargs.setdefault("max_tokens", 1)
     _ = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": "hi"}],
-        max_tokens=1,
-        temperature=0.0,
-        extra_body=extra_body,
+        **_build_chat_completion_kwargs(
+            model, [{"role": "user", "content": "hi"}], smoke_config
+        )
     )
 
     results: List[Optional[Dict[str, Any]]] = [None] * len(ds)
@@ -431,11 +598,7 @@ def regenerate_assistant_content(
                 client,
                 model,
                 ds[i],
-                args.regen_temperature,
-                args.regen_top_p,
-                args.regen_max_tokens,
-                extra_body,
-                args.enable_thinking,
+                regen_config,
             ): i
             for i in range(len(ds))
         }
@@ -463,9 +626,12 @@ def regenerate_assistant_content(
                 )
             if result.pop("_empty_answer_turns", 0):
                 empty_answer_samples += 1
+                max_tokens = regen_config.create_kwargs.get(
+                    "max_tokens", "server default"
+                )
                 tqdm.write(
                     f"[regen][{sample_index}] empty assistant answer "
-                    f"(likely hit max_tokens={args.regen_max_tokens} while reasoning)"
+                    f"(likely hit max_tokens={max_tokens} while reasoning)"
                 )
             results[i] = result
 

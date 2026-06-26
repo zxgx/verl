@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 set -x
+export NCCL_DEBUG=WARN
 
 MODEL_PATH="${MODEL_PATH:-/mnt/model}"
 
@@ -38,4 +39,4 @@ if (( NNODES > 1 && NODE_RANK > 0 )); then
   ARGS+=(--headless)
 fi
 
-exec vllm serve "${ARGS[@]}"
+exec vllm serve "${ARGS[@]}" "$@"
