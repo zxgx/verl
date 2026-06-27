@@ -25,7 +25,7 @@ NEMOTRON_PATH="${NEMOTRON_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/Nemotron-
 CODEALPACA_PATH="${CODEALPACA_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/CodeAlpaca-20K}"
 OUTPUT_PATH="${OUTPUT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_35b_a3b-thinking}"
 REGEN_MODEL="${REGEN_MODEL:-model}"
-REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-512}"
+REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-1024}"
 
 # rank 0 launches its local vLLM, waits for ALL nodes' vLLM to be ready,
 # then runs the regen client. rank>0 just keeps its local vLLM alive.
@@ -40,10 +40,7 @@ TP_SIZE=8 \
 DP_PER_NODE=1 \
 bash "examples/rl_spec/run_vllm_server.sh" \
   --served-model-name model \
-  --reasoning-parser qwen3 \
-  --enable-expert-parallel \
-  --all2all-backend deepep_low_latency \
-  --gpu-memory-utilization 0.85 \
+  --host "::" \
   "$@" &
 VLLM_PID=$!
 trap 'kill "${VLLM_PID}" 2>/dev/null; wait "${VLLM_PID}" 2>/dev/null' EXIT
