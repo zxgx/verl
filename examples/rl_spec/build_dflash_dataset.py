@@ -1,3 +1,4 @@
+      
 # Reproduce 800k DFlash SFT dataset from:
 #   1. nvidia/Nemotron-Post-Training-Dataset-v2
 #   2. sahil2801/CodeAlpaca-20k
@@ -213,8 +214,16 @@ def parse_args() -> argparse.Namespace:
         "--openai_compatible_server",
         type=str,
         default=None,
-        help="If set, regenerate every assistant turn via this OpenAI compatible "
-        "endpoint, e.g. http://localhost:30000 (no trailing /v1).",
+        help="[DEPRECATED, use --openai_compatible_servers] Single OpenAI "
+        "compatible endpoint, e.g. http://localhost:8000 (no trailing /v1).",
+    )
+    parser.add_argument(
+        "--openai_compatible_servers",
+        type=str,
+        default=None,
+        help="Comma-separated list of OpenAI compatible endpoints, e.g. "
+        "'http://node0:8000,http://node1:8000'. Requests are round-robined "
+        "across endpoints. Takes precedence over --openai_compatible_server.",
     )
     parser.add_argument(
         "--regen_model",
@@ -543,23 +552,48 @@ def _regen_one(
     }
 
 
+def _resolve_endpoints(args: argparse.Namespace) -> List[str]:
+    """Normalize CLI flags into a non-empty list of /v1 base URLs."""
+    raw_list: List[str] = []
+    if args.openai_compatible_servers:
+        raw_list = [
+            s.strip() for s in args.openai_compatible_servers.split(",") if s.strip()
+        ]
+    elif args.openai_compatible_server:
+        raw_list = [args.openai_compatible_server]
+
+    endpoints: List[str] = []
+    for url in raw_list:
+        u = url.rstrip("/")
+        if not u.endswith("/v1"):
+            u = u + "/v1"
+        endpoints.append(u)
+    return endpoints
+
+
 def regenerate_assistant_content(
     ds: Dataset, args: argparse.Namespace
 ) -> Dataset:
-    base_url = args.openai_compatible_server.rstrip("/")
-    if not base_url.endswith("/v1"):
-        base_url = base_url + "/v1"
-    client = OpenAI(base_url=base_url, api_key="EMPTY")
+    endpoints = _resolve_endpoints(args)
+    if not endpoints:
+        raise ValueError(
+            "No regen endpoint provided. Pass --openai_compatible_servers."
+        )
+    print(f"Using {len(endpoints)} regen endpoint(s): {endpoints}")
+
+    # One OpenAI client per endpoint. Each sample is pinned to one endpoint by
+    # sample index, so the load is spread evenly across per-node vLLM servers.
+    clients = [OpenAI(base_url=url, api_key="EMPTY") for url in endpoints]
 
     if args.regen_model is None:
         try:
-            models = client.models.list()
+            models = clients[0].models.list()
             model = models.data[0].id
             print(f"Auto-detected regen model: {model}")
         except Exception as e:
             raise ValueError(
-                "Could not auto-detect model id from the server, please pass "
-                "--regen_model explicitly"
+                "Could not auto-detect model id from the first server, please "
+                "pass --regen_model explicitly"
             ) from e
     else:
         model = args.regen_model
@@ -574,28 +608,36 @@ def regenerate_assistant_content(
         f"enable_thinking={regen_config.enable_thinking}"
     )
 
-    # Smoke-test the endpoint before launching the full job.
+    # Smoke-test every endpoint before launching the full job. This fails fast if
+    # any node did not start its local vLLM server correctly.
     smoke_config = RegenGenerationConfig(
         create_kwargs=dict(regen_config.create_kwargs),
         extra_body=dict(regen_config.extra_body),
         enable_thinking=regen_config.enable_thinking,
     )
     smoke_config.create_kwargs.setdefault("max_tokens", 1)
-    _ = client.chat.completions.create(
-        **_build_chat_completion_kwargs(
-            model, [{"role": "user", "content": "hi"}], smoke_config
-        )
-    )
+    for idx, client in enumerate(clients):
+        try:
+            _ = client.chat.completions.create(
+                **_build_chat_completion_kwargs(
+                    model, [{"role": "user", "content": "hi"}], smoke_config
+                )
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"Smoke test failed on endpoint #{idx} ({endpoints[idx]}): {e!r}"
+            ) from e
 
     results: List[Optional[Dict[str, Any]]] = [None] * len(ds)
     full_fallback = 0
     per_turn_failures = 0
     empty_answer_samples = 0
+    n_clients = len(clients)
     with ThreadPoolExecutor(max_workers=args.regen_concurrency) as exe:
         futs = {
             exe.submit(
                 _regen_one,
-                client,
+                clients[i % n_clients],
                 model,
                 ds[i],
                 regen_config,
@@ -682,13 +724,14 @@ def main():
     print(f"  combined size: {len(combined)}")
 
     # Step 4 - (optional) regenerate with the base model
-    if args.openai_compatible_server is not None:
+    if args.openai_compatible_servers or args.openai_compatible_server:
         print(
-            f"[4/4] Regenerating assistant content via {args.openai_compatible_server}"
+            f"[4/4] Regenerating assistant content via "
+            f"{args.openai_compatible_servers or args.openai_compatible_server}"
         )
         combined = regenerate_assistant_content(combined, args)
     else:
-        print("[4/4] Skipping regeneration (no --openai_compatible_server given)")
+        print("[4/4] Skipping regeneration (no --openai_compatible_server(s) given)")
 
     print(f"Dumping to {args.output_path}")
     dump_parquet(combined, args.output_path)
