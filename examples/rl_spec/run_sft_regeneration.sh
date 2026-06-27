@@ -4,7 +4,7 @@
 # rank 0 also runs the regen client, fanning requests to all per-node servers.
 
 set -euo pipefail
-export MODEL_PATH=/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B
+# export MODEL_PATH=/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B
 
 # --- per-node-serving topology --------------------------------------------
 # Force run_vllm_server.sh into its single-node branch on every node:
