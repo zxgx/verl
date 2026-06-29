@@ -252,6 +252,12 @@ def parse_args() -> argparse.Namespace:
         help="Number of in-flight requests to the regen endpoint.",
     )
     parser.add_argument(
+        "--regen_timeout",
+        type=float,
+        default=600.0,
+        help="HTTP timeout in seconds for each regen request.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -607,7 +613,10 @@ def regenerate_assistant_content(
     # pull from a single shared queue (work-stealing), so fast endpoints grab
     # more work and slow ones less -- keeping all per-node vLLM servers saturated
     # despite the large per-sample generation-time variance.
-    clients = [OpenAI(base_url=url, api_key="EMPTY") for url in endpoints]
+    clients = [
+        OpenAI(base_url=url, api_key="EMPTY", timeout=args.regen_timeout)
+        for url in endpoints
+    ]
 
     if args.regen_model is None:
         try:

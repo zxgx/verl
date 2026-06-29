@@ -23,9 +23,10 @@ POLL_SEC="${POLL_SEC:-5}"
 
 NEMOTRON_PATH="${NEMOTRON_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/Nemotron-Post-Training-Dataset-v2}"
 CODEALPACA_PATH="${CODEALPACA_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/CodeAlpaca-20K}"
-OUTPUT_PATH="${OUTPUT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking}"
+OUTPUT_PATH="${OUTPUT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking-v2}"
 REGEN_MODEL="${REGEN_MODEL:-model}"
-REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-2048}"
+REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-8192}"
+REGEN_TIMEOUT="${REGEN_TIMEOUT:-3600.0}"
 
 # rank 0 launches its local vLLM, waits for ALL nodes' vLLM to be ready,
 # then runs the regen client. rank>0 just keeps its local vLLM alive.
@@ -34,15 +35,17 @@ is_worker() { (( ORIG_NNODES > 1 && ORIG_NODE_RANK > 0 )); }
 echo "Node ${ORIG_NODE_RANK}/${ORIG_NNODES}: launching local vLLM (TP=${TP_SIZE}, no DP, no EP)..."
 ARNOLD_WORKER_NUM= \
 ARNOLD_ID= \
+ARNOLD_WORKER_0_HOST= \
+ARNOLD_PORT_0= \
+MASTER_ADDR=127.0.0.1 \
 NNODES=1 \
 NODE_RANK=0 \
-TP_SIZE=8 \
-DP_PER_NODE=1 \
+TP_SIZE=2 \
+DP_PER_NODE=4 \
 bash "examples/rl_spec/run_vllm_server.sh" \
   --reasoning-parser qwen3 \
-  --enable-prefix-caching \
   --served-model-name model \
-  --gpu-memory-utilization 0.85 \
+  --gpu-memory-utilization 0.90 \
   --host "::" \
   "$@" &
 VLLM_PID=$!
@@ -108,8 +111,9 @@ python examples/rl_spec/build_dflash_dataset.py \
   --openai_compatible_servers "${SERVERS_CSV}" \
   --regen_model "${REGEN_MODEL}" \
   --regen_concurrency "${REGEN_CONCURRENCY}" \
+  --regen_timeout "${REGEN_TIMEOUT}" \
   --regen-generation-config '{
       "enable_thinking": true,
-      "max_tokens": 65536
+      "max_tokens": 32768
   }' \
   --output_path "${OUTPUT_PATH}"

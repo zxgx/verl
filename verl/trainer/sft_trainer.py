@@ -517,6 +517,7 @@ def _maybe_wait_for_debugger():
     print(f"[debugpy] rank {rank} waiting for debugger to attach on {host}:{port} ...", flush=True)
     debugpy.wait_for_client()
     print(f"[debugpy] debugger attached on rank {rank}", flush=True)
+    debugpy.breakpoint()
 
 
 def run_sft(config):
