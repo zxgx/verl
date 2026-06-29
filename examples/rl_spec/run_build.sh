@@ -8,8 +8,9 @@ python examples/rl_spec/build_dflash_dataset.py \
     --codealpaca_20k_path /mnt/hdfs/__MERLIN_USER_DIR__/datasets/CodeAlpaca-20K \
     --openai_compatible_server $endpoint \
     --regen_model model \
-    --regen_concurrency 2048 \
+    --regen_concurrency 256 \
     --regen-generation-config '{
-        "enable_thinking": true
+        "enable_thinking": true,
+        "max_tokens": 65536
     }' \
-    --output_path /mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_35b_a3b
+    --output_path debug

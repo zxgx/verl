@@ -4,7 +4,7 @@
 # rank 0 also runs the regen client, fanning requests to all per-node servers.
 
 set -euo pipefail
-# export MODEL_PATH=/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B
+export MODEL_PATH=/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-27B
 
 # --- per-node-serving topology --------------------------------------------
 # Force run_vllm_server.sh into its single-node branch on every node:
@@ -23,9 +23,9 @@ POLL_SEC="${POLL_SEC:-5}"
 
 NEMOTRON_PATH="${NEMOTRON_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/Nemotron-Post-Training-Dataset-v2}"
 CODEALPACA_PATH="${CODEALPACA_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/CodeAlpaca-20K}"
-OUTPUT_PATH="${OUTPUT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_35b_a3b-thinking}"
+OUTPUT_PATH="${OUTPUT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking}"
 REGEN_MODEL="${REGEN_MODEL:-model}"
-REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-1024}"
+REGEN_CONCURRENCY="${REGEN_CONCURRENCY:-2048}"
 
 # rank 0 launches its local vLLM, waits for ALL nodes' vLLM to be ready,
 # then runs the regen client. rank>0 just keeps its local vLLM alive.
@@ -39,7 +39,10 @@ NODE_RANK=0 \
 TP_SIZE=8 \
 DP_PER_NODE=1 \
 bash "examples/rl_spec/run_vllm_server.sh" \
+  --reasoning-parser qwen3 \
+  --enable-prefix-caching \
   --served-model-name model \
+  --gpu-memory-utilization 0.85 \
   --host "::" \
   "$@" &
 VLLM_PID=$!
@@ -106,6 +109,7 @@ python examples/rl_spec/build_dflash_dataset.py \
   --regen_model "${REGEN_MODEL}" \
   --regen_concurrency "${REGEN_CONCURRENCY}" \
   --regen-generation-config '{
-      "enable_thinking": true
+      "enable_thinking": true,
+      "max_tokens": 65536
   }' \
   --output_path "${OUTPUT_PATH}"

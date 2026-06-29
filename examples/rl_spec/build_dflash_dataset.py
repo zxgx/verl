@@ -17,7 +17,8 @@
 import argparse
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -490,12 +491,8 @@ def _assemble_message_content(message: Any, enable_thinking: bool) -> str:
     return f"<think>\n{reasoning}\n</think>\n\n{answer}"
 
 
-def _final_answer_is_empty(content: str) -> bool:
-    """Whether the assistant's final answer (text after the ``</think>`` block)
-    is empty. This typically happens when the model exhausts ``max_tokens``
-    while still reasoning, so it never emits an actual answer."""
-    answer = content.rpartition("</think>")[2]
-    return not answer.strip()
+# Total attempts per assistant turn before giving up: 1 initial run + 2 retries.
+_MAX_REGEN_ATTEMPTS = 3
 
 
 def _regen_one(
@@ -508,11 +505,19 @@ def _regen_one(
 
     Each assistant turn is regenerated conditioning on the (regenerated) history
     so multi-turn samples stay self-consistent.
+
+    Each turn is attempted up to ``_MAX_REGEN_ATTEMPTS`` times. An attempt is
+    considered failed when the API call raises, or when the server reports
+    ``finish_reason == "length"`` (the generation hit ``max_tokens`` before
+    finishing, which usually means the answer was never emitted). Retries rely on
+    the server's sampling stochasticity to produce a different (shorter) output.
+    If every attempt fails the turn falls back to the original assistant content
+    and the per-attempt errors are surfaced to the caller for logging.
     """
     new_messages: List[Dict[str, Any]] = []
     history: List[Dict[str, str]] = []
     turn_errors: List[str] = []
-    empty_answer_turns = 0
+    fallback_turns = 0
     for turn_idx, m in enumerate(sample["messages"]):
         role = m["role"]
         content = m["content"]
@@ -523,21 +528,37 @@ def _regen_one(
             history.append({"role": role, "content": content})
             continue
 
-        try:
-            resp = client.chat.completions.create(
-                **_build_chat_completion_kwargs(model, history, regen_config)
-            )
-            new_content = _assemble_message_content(
-                resp.choices[0].message, regen_config.enable_thinking
-            )
-        except Exception as e:
-            # Fall back to the original assistant content on transient errors,
-            # but surface the failure so the caller can log it with the sample's index.
-            turn_errors.append(f"turn={turn_idx}: {e!r}")
-            new_content = content
+        new_content: Optional[str] = None
+        attempt_errors: List[str] = []
+        for attempt in range(_MAX_REGEN_ATTEMPTS):
+            try:
+                resp = client.chat.completions.create(
+                    **_build_chat_completion_kwargs(model, history, regen_config)
+                )
+                choice = resp.choices[0]
+                finish_reason = getattr(choice, "finish_reason", None)
+                if finish_reason == "length":
+                    # Hit max_tokens mid-generation: treat as a failure and retry.
+                    attempt_errors.append(
+                        f"turn={turn_idx} attempt={attempt}: finish_reason=length "
+                        "(hit max_tokens before finishing)"
+                    )
+                    continue
+                new_content = _assemble_message_content(
+                    choice.message, regen_config.enable_thinking
+                )
+                break
+            except Exception as e:
+                attempt_errors.append(
+                    f"turn={turn_idx} attempt={attempt}: {e!r}"
+                )
 
-        if _final_answer_is_empty(new_content):
-            empty_answer_turns += 1
+        if new_content is None:
+            # All attempts failed -> fall back to the original assistant content
+            # and surface the collected errors so the caller can log them.
+            turn_errors.extend(attempt_errors)
+            fallback_turns += 1
+            new_content = content
 
         new_messages.append(
             {"role": "assistant", "content": new_content, "loss_mask": 1}
@@ -548,7 +569,7 @@ def _regen_one(
         "index": sample["index"],
         "messages": new_messages,
         "_regen_errors": turn_errors,
-        "_empty_answer_turns": empty_answer_turns,
+        "_fallback_turns": fallback_turns,
     }
 
 
@@ -581,8 +602,11 @@ def regenerate_assistant_content(
         )
     print(f"Using {len(endpoints)} regen endpoint(s): {endpoints}")
 
-    # One OpenAI client per endpoint. Each sample is pinned to one endpoint by
-    # sample index, so the load is spread evenly across per-node vLLM servers.
+    # One OpenAI client per endpoint. Samples are NOT statically pinned to an
+    # endpoint; instead every endpoint runs a fixed pool of worker threads that
+    # pull from a single shared queue (work-stealing), so fast endpoints grab
+    # more work and slow ones less -- keeping all per-node vLLM servers saturated
+    # despite the large per-sample generation-time variance.
     clients = [OpenAI(base_url=url, api_key="EMPTY") for url in endpoints]
 
     if args.regen_model is None:
@@ -629,60 +653,84 @@ def regenerate_assistant_content(
             ) from e
 
     results: List[Optional[Dict[str, Any]]] = [None] * len(ds)
-    full_fallback = 0
-    per_turn_failures = 0
-    empty_answer_samples = 0
+    crash_fallback_samples = 0
+    fallback_samples = 0
+    fallback_turns_total = 0
     n_clients = len(clients)
-    with ThreadPoolExecutor(max_workers=args.regen_concurrency) as exe:
-        futs = {
-            exe.submit(
-                _regen_one,
-                clients[i % n_clients],
-                model,
-                ds[i],
-                regen_config,
-            ): i
-            for i in range(len(ds))
-        }
-        for fut in tqdm(
-            as_completed(futs), total=len(futs), desc="regen assistant turns"
-        ):
-            i = futs[fut]
+
+    # Work-stealing dispatch: split the total concurrency budget into a fixed pool
+    # of threads per endpoint, all pulling sample indices from one shared iterator.
+    # Each thread is bound to one endpoint (so per-endpoint concurrency stays
+    # capped at `per_endpoint`), but whichever thread is free grabs the next global
+    # sample -- so endpoints that finish faster automatically process more samples.
+    per_endpoint = max(1, args.regen_concurrency // n_clients)
+    total_threads = per_endpoint * n_clients
+    print(
+        f"Work-stealing dispatch: {n_clients} endpoint(s) x {per_endpoint} "
+        f"thread(s) = {total_threads} concurrent requests over a shared queue."
+    )
+
+    idx_iter = iter(range(len(ds)))
+    idx_lock = threading.Lock()
+    stats_lock = threading.Lock()
+    pbar = tqdm(total=len(ds), desc="regen assistant turns")
+
+    def _next_index() -> Optional[int]:
+        with idx_lock:
+            return next(idx_iter, None)
+
+    def _endpoint_worker(client: OpenAI) -> None:
+        nonlocal crash_fallback_samples, fallback_samples, fallback_turns_total
+        while True:
+            i = _next_index()
+            if i is None:
+                return
             sample_index = ds[i]["index"]
             try:
-                result = fut.result()
+                result = _regen_one(client, model, ds[i], regen_config)
             except Exception as e:
-                tqdm.write(
-                    f"[regen][{sample_index}] task crashed, keeping ORIGINAL sample: {e!r}"
-                )
-                full_fallback += 1
                 results[i] = dict(ds[i])
+                with stats_lock:
+                    crash_fallback_samples += 1
+                    tqdm.write(
+                        f"[regen][{sample_index}] task crashed, keeping ORIGINAL "
+                        f"sample: {e!r}"
+                    )
+                    pbar.update(1)
                 continue
 
+            fallback_turns = result.pop("_fallback_turns", 0)
             turn_errs = result.pop("_regen_errors", []) or []
-            if turn_errs:
-                per_turn_failures += len(turn_errs)
-                tqdm.write(
-                    f"[regen][{sample_index}] {len(turn_errs)} assistant turn(s) "
-                    f"fell back to original content: {'; '.join(turn_errs)}"
-                )
-            if result.pop("_empty_answer_turns", 0):
-                empty_answer_samples += 1
-                max_tokens = regen_config.create_kwargs.get(
-                    "max_tokens", "server default"
-                )
-                tqdm.write(
-                    f"[regen][{sample_index}] empty assistant answer "
-                    f"(likely hit max_tokens={max_tokens} while reasoning)"
-                )
             results[i] = result
+            with stats_lock:
+                if fallback_turns:
+                    fallback_samples += 1
+                    fallback_turns_total += fallback_turns
+                    tqdm.write(
+                        f"[regen][{sample_index}] WARNING: {fallback_turns} "
+                        f"assistant turn(s) fell back to ORIGINAL content after "
+                        f"{_MAX_REGEN_ATTEMPTS} failed attempt(s): "
+                        f"{'; '.join(turn_errs)}"
+                    )
+                pbar.update(1)
 
-    empty_ratio = empty_answer_samples / len(ds) if len(ds) else 0.0
+    with ThreadPoolExecutor(max_workers=total_threads) as exe:
+        worker_futs = [
+            exe.submit(_endpoint_worker, clients[t % n_clients])
+            for t in range(total_threads)
+        ]
+        # Propagate any unexpected error from a worker loop itself.
+        for f in worker_futs:
+            f.result()
+    pbar.close()
+
+    total_fallback_samples = crash_fallback_samples + fallback_samples
+    fallback_ratio = total_fallback_samples / len(ds) if len(ds) else 0.0
     print(
-        f"Regeneration done: full-sample fallbacks={full_fallback}/{len(ds)}, "
-        f"per-turn API errors={per_turn_failures}, "
-        f"empty-assistant-content samples={empty_answer_samples}/{len(ds)} "
-        f"({empty_ratio:.4%})"
+        f"Regeneration done: {total_fallback_samples}/{len(ds)} sample(s) "
+        f"({fallback_ratio:.4%}) fell back to original content "
+        f"(task-crash={crash_fallback_samples}, retry-exhausted={fallback_samples} "
+        f"covering {fallback_turns_total} turn(s))."
     )
     return Dataset.from_list(results)
 
