@@ -91,6 +91,7 @@ __all__ = [
     "tv_loss_triton",
     "is_triton_available",
     "compute_token_loss",
+    "compute_token_loss_with_metrics",
     "student_argmax_and_ce",
     "e2e_multi_step_tv",
 ]
@@ -387,16 +388,19 @@ if _TRITON_AVAILABLE:
     def _draft_loss_kernel(
         s_logit_ptr,  # (T, V) fp32 student logits (already / s_tau)
         t_logit_ptr,  # (T, V) fp32 teacher logits (already / t_tau); unused for CE
-        target_ptr,  # (T,) int64 hard labels; unused for KL/TV
+        target_ptr,  # (T,) int64 hard labels; unused for KL/TV (but read for metrics)
         grad_out_ptr,  # (T,) fp32 upstream grad on the per-token loss
         loss_ptr,  # (T,) fp32 per-token loss output
         d_logit_ptr,  # (T, V) fp32 grad w.r.t. *student* pre-tau logits output
+        argmax_ptr,  # (T,) int64 student argmax index output (metrics only)
+        metric_ce_ptr,  # (T,) fp32 hard-label CE at temperature 1 output (metrics only)
         T,
         V,
         s_tau,
         stride_t,
         MODE: tl.constexpr,
         COMPUTE_GRAD: tl.constexpr,
+        COMPUTE_METRICS: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -410,6 +414,14 @@ if _TRITON_AVAILABLE:
         s_sum = 0.0
         t_max = -float("inf")
         t_sum = 0.0
+        # Metrics (computed from the *raw* logits z = s * s_tau, i.e. temperature 1)
+        # are folded into this same vocab sweep so no second lm_head projection is
+        # needed: ``z_max`` / ``z_sum`` give the raw log-sum-exp for the hard-label
+        # CE, and ``am_*`` track the raw argmax (== student argmax, tau-invariant).
+        z_max = -float("inf")
+        z_sum = 0.0
+        am_val = -float("inf")
+        am_idx = 0
         for off in range(0, V, BLOCK_V):
             cols = off + tl.arange(0, BLOCK_V)
             mask = cols < V
@@ -418,6 +430,16 @@ if _TRITON_AVAILABLE:
             new_max = tl.maximum(s_max, blk_max)
             s_sum = s_sum * tl.exp(s_max - new_max) + tl.sum(tl.exp(s - new_max), axis=0)
             s_max = new_max
+            if COMPUTE_METRICS:
+                z = s * s_tau
+                blk_zmax = tl.max(z, axis=0)
+                new_zmax = tl.maximum(z_max, blk_zmax)
+                z_sum = z_sum * tl.exp(z_max - new_zmax) + tl.sum(tl.exp(z - new_zmax), axis=0)
+                z_max = new_zmax
+                blk_aidx = tl.argmax(s, axis=0)
+                take = blk_max > am_val
+                am_val = tl.where(take, blk_max, am_val)
+                am_idx = tl.where(take, off + blk_aidx, am_idx)
             if MODE != 0:
                 t = tl.load(t_row + cols, mask=mask, other=-float("inf"))
                 blk_tmax = tl.max(t, axis=0)
@@ -427,6 +449,14 @@ if _TRITON_AVAILABLE:
         s_lse = s_max + tl.log(s_sum)
         t_lse = t_max + tl.log(t_sum)
         go = tl.load(grad_out_ptr + row)
+
+        if COMPUTE_METRICS:
+            # Hard-label CE at temperature 1: logsumexp(z) - z[target], with z raw.
+            tgt_m = tl.load(target_ptr + row)
+            raw_lse = z_max + tl.log(z_sum)
+            tgt_raw = tl.load(s_row + tgt_m) * s_tau
+            tl.store(metric_ce_ptr + row, raw_lse - tgt_raw)
+            tl.store(argmax_ptr + row, am_idx.to(tl.int64))
 
         if MODE == 0:  # CE: loss = lse - logit[target]
             tgt = tl.load(target_ptr + row)
@@ -485,8 +515,14 @@ if _TRITON_AVAILABLE:
             tl.store(loss_ptr + row, loss_acc)
 
 
-def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau):
-    """Run the fused kernel over one ``(T, V)`` logit chunk; return ``(loss, d_logit)``.
+def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau, compute_metrics=False):
+    """Run the fused kernel over one ``(T, V)`` logit chunk.
+
+    Returns ``(loss, d_logit, (argmax, metric_ce))`` -- ``d_logit`` is ``None`` when
+    ``compute_grad`` is False; ``argmax`` / ``metric_ce`` are ``None`` when
+    ``compute_metrics`` is False. The metrics (student argmax + hard-label CE at
+    temperature 1) are produced inside the same kernel sweep that computes the loss,
+    so they cost no extra ``lm_head`` projection.
 
     All pointer inputs are forced contiguous: the kernel addresses rows / labels
     with unit stride, but the upstream grad handed to ``backward`` is often a
@@ -509,6 +545,14 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau)
         grad_out = torch.ones(T, dtype=torch.float32, device=s_logits.device)
     else:
         grad_out = grad_out.contiguous()
+    if compute_metrics:
+        argmax = torch.empty(T, dtype=torch.int64, device=s_logits.device)
+        metric_ce = torch.empty(T, dtype=torch.float32, device=s_logits.device)
+    else:
+        # Unused placeholders (never dereferenced: the metric stores are compiled
+        # out when COMPUTE_METRICS is False).
+        argmax = target_ids
+        metric_ce = loss
     block_v = min(triton.next_power_of_2(V), 8192)
     _draft_loss_kernel[(T,)](
         s_logits,
@@ -517,15 +561,19 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau)
         grad_out,
         loss,
         d_logit,
+        argmax,
+        metric_ce,
         T,
         V,
         float(s_tau),
         s_logits.stride(0),
         MODE=mode,
         COMPUTE_GRAD=compute_grad,
+        COMPUTE_METRICS=compute_metrics,
         BLOCK_V=block_v,
     )
-    return loss, (d_logit if compute_grad else None)
+    metrics = (argmax, metric_ce) if compute_metrics else (None, None)
+    return loss, (d_logit if compute_grad else None), metrics
 
 
 class _TritonFn(torch.autograd.Function):
@@ -548,7 +596,7 @@ class _TritonFn(torch.autograd.Function):
                 s_logits = _logits_chunk(s_h[start:end], s_w, s_tau)
                 t_logits = None if is_ce else _logits_chunk(t_h[start:end], t_w, t_tau)
                 tgt = target_ids[start:end] if is_ce else None
-                chunk_loss, _ = _launch(mode, s_logits, t_logits, tgt, None, False, s_tau)
+                chunk_loss, _, _ = _launch(mode, s_logits, t_logits, tgt, None, False, s_tau)
                 loss[start:end] = chunk_loss
         ctx.save_for_backward(s_h, s_w, t_h, t_w, target_ids)
         ctx.mode = int(mode)
@@ -573,7 +621,75 @@ class _TritonFn(torch.autograd.Function):
                 s_logits = _logits_chunk(s_h[start:end], s_w, s_tau)
                 t_logits = None if ctx.is_ce else _logits_chunk(t_h[start:end], t_w, t_tau)
                 tgt = target_ids[start:end] if ctx.is_ce else None
-                _, d_logit = _launch(mode, s_logits, t_logits, tgt, grad_loss[start:end], True, s_tau)
+                _, d_logit, _ = _launch(mode, s_logits, t_logits, tgt, grad_loss[start:end], True, s_tau)
+                d_logit_cast = d_logit.to(s_w.dtype)
+                if d_s_h is not None:
+                    d_s_h[start:end] = (d_logit_cast @ s_w).to(d_s_h.dtype)
+                if d_s_w_acc is not None:
+                    d_s_w_acc += (d_logit_cast.t() @ s_h[start:end].to(s_w.dtype)).float()
+        d_s_w = d_s_w_acc.to(s_w.dtype) if d_s_w_acc is not None else None
+        return d_s_h, d_s_w, None, None, None, None, None, None, None
+
+
+class _TritonLossMetricsFn(torch.autograd.Function):
+    """Like :class:`_TritonFn`, but the fused kernel *also* returns the no-grad
+    metrics (student argmax-correctness + hard-label CE at temperature 1) computed
+    from the very same logit sweep, so the metrics no longer cost a second
+    ``lm_head`` projection (the old ``student_argmax_and_ce`` pass).
+
+    Returns ``(loss, correct, ce)``; ``correct`` / ``ce`` are marked
+    non-differentiable. The backward is identical to :class:`_TritonFn` -- only the
+    loss carries gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, s_h, s_w, t_h, t_w, target_ids, mode, s_tau, t_tau, chunk_size):  # type: ignore[override]
+        _require_triton()
+        M = s_h.shape[0]
+        V = s_w.shape[0]
+        is_ce = mode == _MODE_CE
+        safe_tgt = target_ids.reshape(-1).to(torch.int64).clamp(0, V - 1)
+        loss = s_h.new_zeros(M, dtype=torch.float32)
+        ce = s_h.new_zeros(M, dtype=torch.float32)
+        argmax = torch.zeros(M, dtype=torch.int64, device=s_h.device)
+        with torch.no_grad():
+            for start in range(0, M, chunk_size):
+                end = min(start + chunk_size, M)
+                s_logits = _logits_chunk(s_h[start:end], s_w, s_tau)
+                t_logits = None if is_ce else _logits_chunk(t_h[start:end], t_w, t_tau)
+                chunk_loss, _, (chunk_argmax, chunk_ce) = _launch(
+                    mode, s_logits, t_logits, safe_tgt[start:end], None, False, s_tau, compute_metrics=True
+                )
+                loss[start:end] = chunk_loss
+                ce[start:end] = chunk_ce
+                argmax[start:end] = chunk_argmax
+        correct = argmax == safe_tgt
+        ctx.save_for_backward(s_h, s_w, t_h, t_w, safe_tgt)
+        ctx.mode = int(mode)
+        ctx.is_ce = bool(is_ce)
+        ctx.s_tau, ctx.t_tau, ctx.chunk_size = float(s_tau), float(t_tau), int(chunk_size)
+        ctx.mark_non_differentiable(correct, ce)
+        return loss, correct, ce
+
+    @staticmethod
+    def backward(ctx, grad_loss, grad_correct, grad_ce):  # type: ignore[override]
+        # Only ``loss`` is differentiable; ``correct`` / ``ce`` are metrics.
+        s_h, s_w, t_h, t_w, target_ids = ctx.saved_tensors
+        mode, s_tau, t_tau, chunk_size = ctx.mode, ctx.s_tau, ctx.t_tau, ctx.chunk_size
+        M, H = s_h.shape
+        V = s_w.shape[0]
+        need_dh, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_dh or need_dw):
+            return None, None, None, None, None, None, None, None, None
+        d_s_h = torch.zeros_like(s_h) if need_dh else None
+        d_s_w_acc = torch.zeros(V, H, device=s_w.device, dtype=torch.float32) if need_dw else None
+        with torch.no_grad():
+            for start in range(0, M, chunk_size):
+                end = min(start + chunk_size, M)
+                s_logits = _logits_chunk(s_h[start:end], s_w, s_tau)
+                t_logits = None if ctx.is_ce else _logits_chunk(t_h[start:end], t_w, t_tau)
+                tgt = target_ids[start:end] if ctx.is_ce else None
+                _, d_logit, _ = _launch(mode, s_logits, t_logits, tgt, grad_loss[start:end], True, s_tau)
                 d_logit_cast = d_logit.to(s_w.dtype)
                 if d_s_h is not None:
                     d_s_h[start:end] = (d_logit_cast @ s_w).to(d_s_h.dtype)
@@ -696,6 +812,87 @@ def compute_token_loss(
             student_hidden, lm_head_weight, teacher_hidden, t_w, temperature, teacher_temperature, chunk_size, backend
         )
     raise ValueError(f"Unknown draft loss_type {loss_type!r}; expected one of {DRAFT_LOSS_TYPES}")
+
+
+def compute_token_loss_with_metrics(
+    loss_type: str,
+    student_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    *,
+    target_ids: torch.Tensor,
+    teacher_hidden: Optional[torch.Tensor] = None,
+    teacher_weight: Optional[torch.Tensor] = None,
+    temperature: float = 1.0,
+    teacher_temperature: float = 1.0,
+    kl_direction: str = "forward",
+    chunk_size: int = _DEFAULT_CHUNK,
+    backend: str = "chunked",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-token loss **and** the logging metrics in one shot.
+
+    Returns ``(loss, correct, ce)`` where ``loss`` is the same gradient-bearing
+    ``(M,)`` vector as :func:`compute_token_loss`, ``correct`` is the per-token
+    ``(student_argmax == target)`` boolean and ``ce`` is the hard-label
+    cross-entropy at temperature 1 -- i.e. exactly what :func:`student_argmax_and_ce`
+    returns, but computed *without a second* ``lm_head`` projection.
+
+    For ``backend="triton"`` the metrics are folded into the fused loss kernel's
+    existing vocab sweep (the optimization). For ``"chunked"`` / ``"torch"`` (and
+    CPU / no-triton) it transparently falls back to ``compute_token_loss`` followed
+    by ``student_argmax_and_ce`` -- identical numbers, just not fused.
+
+    ``target_ids`` is required for *all* loss types here (the metrics always need the
+    realized next token), unlike :func:`compute_token_loss` where ``kl`` / ``tv`` do
+    not consume it for the loss itself.
+    """
+    if target_ids is None:
+        raise ValueError("compute_token_loss_with_metrics requires target_ids for the metrics")
+    if loss_type not in DRAFT_LOSS_TYPES:
+        raise ValueError(f"Unknown draft loss_type {loss_type!r}; expected one of {DRAFT_LOSS_TYPES}")
+
+    M = student_hidden.shape[0]
+    if M == 0:
+        empty = student_hidden.new_zeros(0, dtype=torch.float32)
+        return empty, torch.zeros(0, dtype=torch.bool, device=student_hidden.device), empty.clone()
+
+    if loss_type != "ce" and teacher_hidden is None:
+        raise ValueError(f"loss_type={loss_type!r} requires teacher_hidden")
+
+    # Fused fast path: the triton kernel emits the metrics alongside the loss.
+    if backend == "triton" and is_triton_available():
+        if loss_type == "ce":
+            mode = _MODE_CE
+            t_h, t_w = _empty_teacher_like(student_hidden, lm_head_weight)
+        else:
+            t_w = (teacher_weight if teacher_weight is not None else lm_head_weight).detach()
+            t_h = teacher_hidden.detach()
+            if loss_type == "kl":
+                mode = _MODE_KL_FWD if kl_direction == "forward" else _MODE_KL_REV
+            else:  # tv
+                mode = _MODE_TV
+        loss, correct, ce = _TritonLossMetricsFn.apply(
+            student_hidden, lm_head_weight, t_h, t_w, target_ids, mode, temperature, teacher_temperature, chunk_size
+        )
+        return loss, correct, ce
+
+    # Fallback: unfused but identical numbers (the loss backend + the separate
+    # metrics pass). Used on CPU / when triton is unavailable, and for the
+    # ``torch`` / ``chunked`` reference backends.
+    loss = compute_token_loss(
+        loss_type,
+        student_hidden,
+        lm_head_weight,
+        target_ids=target_ids,
+        teacher_hidden=teacher_hidden,
+        teacher_weight=teacher_weight,
+        temperature=temperature,
+        teacher_temperature=teacher_temperature,
+        kl_direction=kl_direction,
+        chunk_size=chunk_size,
+        backend=backend,
+    )
+    correct, ce = student_argmax_and_ce(student_hidden, lm_head_weight, target_ids, chunk_size)
+    return loss, correct, ce
 
 
 @torch.no_grad()

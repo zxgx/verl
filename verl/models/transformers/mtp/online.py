@@ -461,7 +461,7 @@ def _compute_token_loss(
     keeps the simple ``logits_fn`` cross-entropy path; ``kl`` / ``tv`` distill the
     base next-token distribution read from ``target_final_hidden``.
     """
-    from ..draft_loss import compute_token_loss, student_argmax_and_ce
+    from ..draft_loss import compute_token_loss_with_metrics
 
     if loss_type == "ce" and lm_head_weight is None:
         kept_logits = logits_fn(kept_hidden)
@@ -482,7 +482,10 @@ def _compute_token_loss(
         teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
 
     per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
-    loss_per_token = compute_token_loss(
+    # Fused loss + (argmax-correct, hard-CE) metrics: for the triton backend the
+    # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
+    # projection (the old separate ``student_argmax_and_ce`` pass).
+    loss_per_token, pred_correct, ce_per_token = compute_token_loss_with_metrics(
         per_token_loss_type,
         kept_hidden,
         lm_head_weight,
@@ -495,5 +498,4 @@ def _compute_token_loss(
         chunk_size=loss_chunk_size,
         backend=loss_backend,
     )
-    pred_correct, ce_per_token = student_argmax_and_ce(kept_hidden, lm_head_weight, kept_targets, loss_chunk_size)
     return loss_per_token, pred_correct, ce_per_token

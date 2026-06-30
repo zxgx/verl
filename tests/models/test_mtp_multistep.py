@@ -50,7 +50,9 @@ class _StubMTP(nn.Module):
         self.fc = nn.Linear(2 * h, h, bias=False)
         self.proj = nn.Linear(h, h, bias=False)
 
-    def forward(self, next_embedding, target_hidden, cu_seqlens, max_seqlen, position_ids=None):
+    def forward(
+        self, next_embedding, target_hidden, cu_seqlens, max_seqlen, position_ids=None, sp_size=1, sp_rank=0, sp_group=None
+    ):
         x = self.fc(torch.cat([self.pre_e(next_embedding), self.pre_h(target_hidden)], dim=-1))
         return self.proj(torch.tanh(x))
 

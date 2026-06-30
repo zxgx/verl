@@ -550,7 +550,7 @@ def _compute_token_loss(
     is read from ``target_final_hidden[p - 1]`` (the base final hidden that the
     shared ``lm_head`` turns into the teacher logits).
     """
-    from ..draft_loss import compute_token_loss, student_argmax_and_ce
+    from ..draft_loss import compute_token_loss_with_metrics
 
     # Legacy CE path: reuse one (M, V) projection for loss + metrics.
     if loss_type == "ce" and lm_head_weight is None:
@@ -575,7 +575,10 @@ def _compute_token_loss(
     # e2e_tv supervises per-step TV; the multi-step block composition (Eq. 13) is
     # applied by the caller. Here we just produce the per-position TV distances.
     per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
-    loss_per_token = compute_token_loss(
+    # Fused loss + (argmax-correct, hard-CE) metrics: for the triton backend the
+    # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
+    # projection (the old separate ``student_argmax_and_ce`` pass).
+    loss_per_token, pred_correct, ce_per_token = compute_token_loss_with_metrics(
         per_token_loss_type,
         kept_hidden,
         lm_head_weight,
@@ -588,7 +591,6 @@ def _compute_token_loss(
         chunk_size=loss_chunk_size,
         backend=loss_backend,
     )
-    pred_correct, ce_per_token = student_argmax_and_ce(kept_hidden, lm_head_weight, kept_targets, loss_chunk_size)
     return loss_per_token, pred_correct, ce_per_token
 
 

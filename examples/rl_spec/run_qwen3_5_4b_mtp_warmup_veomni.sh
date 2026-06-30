@@ -25,21 +25,49 @@ if [ "$debug" = "1" ]; then
     export VERL_DEBUGPY_RANK=${VERL_DEBUGPY_RANK:-0}
 fi
 
-# ===================================== Torch Profiler =====================================
-# Enable with: profile=1 bash run_...sh   (optionally profile_start/profile_end/profile_contents)
+# ===================================== Profiler =====================================
+# Enable with: profile=1 bash run_...sh
+#   profile_tool=torch (default) -> torch.profiler chrome traces (in-process, no wrapper)
+#   profile_tool=nsys            -> wraps torchrun in `nsys profile` with a cudaProfilerApi
+#                                   capture range driven by verl's start/stop_profile hooks
+# Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
 profile=${profile:-0}
+profile_tool=${profile_tool:-torch}
 profile_start=${profile_start:-5}
 profile_end=${profile_end:-6}
-profile_contents=${profile_contents:-[cuda,cpu,stack]}
+profile_contents=${profile_contents:-[cuda,cpu]}
+profile_ranks=${profile_ranks:-[0]}
 PROFILER=()
+LAUNCH_PREFIX=()
 if [ "$profile" = "1" ]; then
     PROFILER=(
         trainer.profile_interval=[$profile_start,$profile_end]
         profiler.enable=True
-        profiler.tool=torch
-        profiler.tool_config.torch.contents=$profile_contents
-        profiler.ranks=[0]
+        profiler.ranks=$profile_ranks
     )
+    if [ "$profile_tool" = "nsys" ]; then
+        nsys_out=${nsys_out:-logs/nsys_${exp_name}_$(date +%H%M%S)}
+        PROFILER+=(
+            profiler.tool=nsys
+            profiler.tool_config.nsys.discrete=False
+        )
+        # capture-range=cudaProfilerApi: nsys only records between the
+        # torch.cuda.profiler.start()/stop() calls verl issues at the steps above.
+        LAUNCH_PREFIX=(
+            nsys profile
+            --capture-range=cudaProfilerApi
+            --capture-range-end=stop
+            --trace=cuda,nvtx,cudnn,cublas,osrt
+            --cuda-memory-usage=true
+            --force-overwrite=true
+            --output="$nsys_out"
+        )
+    else
+        PROFILER+=(
+            profiler.tool=torch
+            profiler.tool_config.torch.contents=$profile_contents
+        )
+    fi
 fi
 
 # ===================================== MTP =====================================
@@ -153,7 +181,7 @@ TRAINER=(
 start_time=$(date +%Y%m%d)_$(date +%H%M%S)
 mkdir -p logs
 
-torchrun \
+"${LAUNCH_PREFIX[@]}" torchrun \
     --nnodes=$nnodes \
     --node_rank=$node_rank \
     --nproc_per_node=8 \

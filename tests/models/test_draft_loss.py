@@ -33,6 +33,7 @@ from verl.models.transformers.draft_loss import (
     ce_loss,
     ce_reference,
     compute_token_loss,
+    compute_token_loss_with_metrics,
     e2e_multi_step_tv,
     kl_loss,
     kl_reference,
@@ -408,6 +409,194 @@ def test_triton_large_vocab_tiling(big_v):
         gh_ref = torch.autograd.grad(ref.sum(), s_h, retain_graph=True)[0]
         gh = torch.autograd.grad(out.sum(), x)[0]
         torch.testing.assert_close(gh, gh_ref, atol=1e-3, rtol=1e-2, msg=f"{name} backward (V={big_v})")
+
+
+# --------------------------------------------------------------------------- #
+# Fused loss + metrics (compute_token_loss_with_metrics)                       #
+#                                                                             #
+# The metrics (argmax-correct, hard-CE @ tau=1) must equal the old separate    #
+# ``student_argmax_and_ce`` pass, and -- crucially -- adding the fused metrics  #
+# must NOT change the loss value or its d_hidden / d_weight gradients.         #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("backend", ["torch", "chunked"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv"])
+def test_with_metrics_cpu_matches_separate_calls(backend, loss_type):
+    """Fused (loss, correct, ce) == the legacy two calls, with identical grads and
+    non-differentiable metrics. Covers the CPU fallback path used by both drafters."""
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", seed=21)
+    kw = dict(target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend=backend, chunk_size=8)
+
+    loss_ref = compute_token_loss(loss_type, s_h, s_w, **kw)
+    correct_ref, ce_ref = student_argmax_and_ce(s_h, s_w, target_ids, chunk_size=8)
+    g = torch.randn_like(loss_ref)
+    dh_ref, dw_ref = torch.autograd.grad((loss_ref * g).sum(), (s_h, s_w))
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    kw2 = dict(kw, backend=backend)
+    loss, correct, ce = compute_token_loss_with_metrics(loss_type, s_h2, s_w2, **kw2)
+
+    torch.testing.assert_close(loss, loss_ref)
+    assert torch.equal(correct, correct_ref)
+    torch.testing.assert_close(ce, ce_ref)
+    # Metrics carry no gradient; the loss still backprops to the student tensors.
+    assert correct.dtype == torch.bool and not correct.requires_grad and not ce.requires_grad
+    dh, dw = torch.autograd.grad((loss * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh, dh_ref)
+    torch.testing.assert_close(dw, dw_ref)
+
+
+def test_with_metrics_validation_and_empty():
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", requires_grad=False)
+    with pytest.raises(ValueError):
+        compute_token_loss_with_metrics("ce", s_h, s_w, target_ids=None)  # metrics need targets
+    with pytest.raises(ValueError):
+        compute_token_loss_with_metrics("kl", s_h, s_w, target_ids=target_ids)  # missing teacher
+    with pytest.raises(ValueError):
+        compute_token_loss_with_metrics("bogus", s_h, s_w, target_ids=target_ids)
+    # Empty supervised set returns aligned empty (loss, correct, ce).
+    empty_h = torch.zeros(0, H, requires_grad=True)
+    loss, correct, ce = compute_token_loss_with_metrics(
+        "tv", empty_h, s_w, target_ids=torch.zeros(0, dtype=torch.long), teacher_hidden=torch.zeros(0, H), teacher_weight=s_w
+    )
+    assert loss.shape == (0,) and correct.shape == (0,) and ce.shape == (0,)
+    assert correct.dtype == torch.bool
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("loss_type", ["ce", "kl_forward", "kl_reverse", "tv"])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_with_metrics_triton_fused(loss_type, temperature):
+    """The fused triton kernel's loss/grad match the reference and its metrics match
+    the dense argmax + F.cross_entropy(@tau=1), including a non-unit temperature
+    (which exercises the raw-logit metric recovery z = s_logits * s_tau)."""
+    device = "cuda"
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs(device, seed=23)
+
+    if loss_type == "ce":
+        lt, direction = "ce", "forward"
+        loss_ref = ce_reference(s_h, s_w, target_ids, temperature)
+    elif loss_type.startswith("kl"):
+        lt, direction = "kl", loss_type.split("_")[1]
+        loss_ref = kl_reference(s_h, s_w, t_h, t_w, direction, temperature, 1.0)
+    else:
+        lt, direction = "tv", "forward"
+        loss_ref = tv_reference(s_h, s_w, t_h, t_w, temperature, 1.0)
+
+    dense = (s_h @ s_w.T).float()
+    ce_ref = F.cross_entropy(dense, target_ids, reduction="none")
+    correct_ref = dense.argmax(-1) == target_ids
+    g = torch.randn_like(loss_ref)
+    dh_ref, dw_ref = torch.autograd.grad((loss_ref * g).sum(), (s_h, s_w))
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    kw = dict(target_ids=target_ids, temperature=temperature, backend="triton", chunk_size=16)
+    if lt != "ce":
+        kw.update(teacher_hidden=t_h, teacher_weight=t_w, kl_direction=direction)
+    loss, correct, ce = compute_token_loss_with_metrics(lt, s_h2, s_w2, **kw)
+
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(ce, ce_ref, atol=1e-4, rtol=1e-3)
+    assert torch.equal(correct, correct_ref)
+    assert not correct.requires_grad and not ce.requires_grad
+    dh, dw = torch.autograd.grad((loss * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh, dh_ref, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(dw, dw_ref, atol=1e-3, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("big_v", [9000, 32011])
+def test_with_metrics_triton_large_vocab(big_v):
+    """Vocab > BLOCK_V exercises the fused metric reductions across multiple tiles."""
+    device = "cuda"
+    torch.manual_seed(29)
+    m, h = 19, 32
+    s_h = torch.randn(m, h, device=device, requires_grad=True)
+    s_w = torch.randn(big_v, h, device=device) * 0.03
+    t_h = torch.randn(m, h, device=device)
+    t_w = torch.randn(big_v, h, device=device) * 0.03
+    target_ids = torch.randint(0, big_v, (m,), device=device)
+
+    dense = (s_h @ s_w.T).float()
+    ce_ref = F.cross_entropy(dense, target_ids, reduction="none")
+    correct_ref = dense.argmax(-1) == target_ids
+
+    loss, correct, ce = compute_token_loss_with_metrics(
+        "tv", s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend="triton", chunk_size=16
+    )
+    torch.testing.assert_close(loss, tv_reference(s_h, s_w, t_h, t_w), atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(ce, ce_ref, atol=1e-4, rtol=1e-3)
+    assert torch.equal(correct, correct_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+def test_with_metrics_triton_teacher_no_grad():
+    """Fused path: teacher tensors stay grad-free; only the student loss backprops."""
+    device = "cuda"
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs(device, seed=31)
+    t_h = t_h.clone().requires_grad_(True)
+    t_w = t_w.clone().requires_grad_(True)
+    loss, correct, ce = compute_token_loss_with_metrics(
+        "kl", s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend="triton"
+    )
+    loss.sum().backward()
+    assert t_h.grad is None and t_w.grad is None
+    assert s_h.grad is not None
+
+
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
+def test_drafter_helpers_route_through_fused_metrics(loss_type):
+    """Both drafter ``_compute_token_loss`` helpers (MTP + DFlash) return the fused
+    (loss, correct, ce). ``e2e_tv`` is mapped to per-token ``tv`` internally, so it
+    must match the ``tv`` loss; the metrics always match ``student_argmax_and_ce``."""
+    from verl.models.transformers.dflash.online import _compute_token_loss as dflash_ctl
+    from verl.models.transformers.mtp.online import _compute_token_loss as mtp_ctl
+
+    torch.manual_seed(33)
+    m_loc = 12
+    kept_hidden = torch.randn(m_loc, H)
+    s_w = torch.randn(V, H) * 0.05
+    kept_targets = torch.randint(0, V, (m_loc,))
+    kept_label_indices = torch.randint(1, 60, (m_loc,))
+    target_final_hidden = torch.randn(80, H)
+
+    per_token_type = "tv" if loss_type == "e2e_tv" else loss_type
+    teacher_idx = (kept_label_indices - 1).clamp(min=0)
+    th = target_final_hidden.index_select(0, teacher_idx)
+    if per_token_type == "ce":
+        ref_loss_fn = lambda x: ce_loss(x, s_w, kept_targets, chunk_size=8, backend="chunked")
+    elif per_token_type == "kl":
+        ref_loss_fn = lambda x: kl_loss(x, s_w, th, s_w, "forward", chunk_size=8, backend="chunked")
+    else:
+        ref_loss_fn = lambda x: tv_loss(x, s_w, th, s_w, chunk_size=8, backend="chunked")
+
+    for ctl in (mtp_ctl, dflash_ctl):
+        x = kept_hidden.detach().clone().requires_grad_(True)
+        loss, correct, ce = ctl(
+            loss_type=loss_type,
+            kept_hidden=x,
+            kept_targets=kept_targets,
+            kept_label_indices=kept_label_indices,
+            logits_fn=lambda h: h @ s_w.T,
+            lm_head_weight=s_w,
+            target_final_hidden=target_final_hidden,
+            kl_direction="forward",
+            loss_temperature=1.0,
+            loss_teacher_temperature=1.0,
+            loss_backend="chunked",
+            loss_chunk_size=8,
+        )
+        ref_loss = ref_loss_fn(kept_hidden)
+        c_ref, ce_ref = student_argmax_and_ce(kept_hidden, s_w, kept_targets, 8)
+        torch.testing.assert_close(loss, ref_loss)
+        assert torch.equal(correct, c_ref)
+        torch.testing.assert_close(ce, ce_ref)
+        # Gradient still flows to the student hidden through the fused loss.
+        loss.sum().backward()
+        assert x.grad is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="bf16 path is GPU-only")
