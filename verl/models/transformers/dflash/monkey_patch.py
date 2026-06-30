@@ -252,15 +252,22 @@ def _run_dflash_branch(model: nn.Module, output):
         weight = _full_detach(lm_weight).to(hidden.dtype).clone()
         return F.linear(hidden, weight)
 
-    # KL / TV distillation: form the teacher next-token distribution from the base
-    # final hidden state + the shared (detached) lm_head. ``clone()`` for the same
-    # FSDP2 reshard-free reason as ``logits_fn`` -- the chunked loss saves the
-    # weight for its backward recompute.
+    # Provide the (detached) shared lm_head weight for ALL loss types -- including CE.
+    # This routes the per-token loss through the memory-efficient backend
+    # (chunked / triton) that streams the vocab, instead of the legacy CE path
+    # (online.py ``_compute_token_loss``) that materializes the full ``(M, V)`` logits
+    # in one matmul and OOMs at long sequences / many anchors. For CE this is
+    # numerically identical to ``F.cross_entropy`` (see tests/models/test_draft_loss.py);
+    # it only trades a logit recompute in the backward for not storing the slab.
+    # ``clone()`` for the FSDP2 reshard-free reason: ``full_tensor()`` aliases the
+    # all-gather buffer FSDP2 frees on the post-forward reshard, and the chunked loss
+    # saves this weight for its backward recompute.
     loss_type = getattr(cfg, "loss_type", "ce")
-    lm_head_weight = None
+    lm_head_weight = _full_detach(lm_weight).clone()
+    # KL / TV / e2e_tv also need the base final pre-logit hidden (the teacher
+    # next-token distribution); CE does not.
     target_final_hidden = None
     if loss_type in ("kl", "tv", "e2e_tv"):
-        lm_head_weight = _full_detach(lm_weight).clone()
         target_final_hidden = _gather_final_hidden(model, inputs)
 
     loss, metrics = dflash_train_forward(

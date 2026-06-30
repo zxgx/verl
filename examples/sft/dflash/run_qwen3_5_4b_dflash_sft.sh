@@ -52,6 +52,15 @@ DFLASH_DRAFT_PATH=${DFLASH_DRAFT_PATH:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Q
 TRAIN_FILES=${TRAIN_FILES:-$HOME/data/gsm8k/train.parquet}
 VAL_FILES=${VAL_FILES:-$HOME/data/gsm8k/test.parquet}
 
+# Dataset: ConversationSFTDataset (thinking-aware, whole-conversation render; honors
+# the per-message loss_mask and drops truncated reasoning-only rows). Mirrors the MTP
+# warmup wiring. MAX_LENGTH caps the packed sequence (truncation=right); for the long
+# 27B "thinking" rollouts raise it to cover more of the response if memory allows.
+MAX_LENGTH=${MAX_LENGTH:-4096}
+ENABLE_THINKING=${ENABLE_THINKING:-True}   # render embedded <think> reasoning (thinking dataset)
+# DROP_TRUNCATED defaults to True inside ConversationSFTDataset; to keep the
+# reasoning-only rows pass +data.drop_truncated=False as an extra override.
+
 SP_SIZE=${SP_SIZE:-1}               # ulysses sequence parallel
 EP_SIZE=${EP_SIZE:-1}               # expert parallel (veomni only; >1 for MoE)
 MICRO_BATCH_SIZE_PER_GPU=${MICRO_BATCH_SIZE_PER_GPU:-2}
@@ -111,15 +120,27 @@ DFLASH_CONFIG=(
     model.dflash.lr="${DFLASH_LR}"
 )
 
-torchrun --standalone --nnodes=1 --nproc_per_node="${nproc_per_node}" \
+# Multi-node aware: NNODES / NODE_RANK / MASTER_ADDR / MASTER_PORT are read from the
+# environment (set by the launcher or the cluster); the defaults give a single-node
+# run. nproc_per_node is the number of GPUs per node.
+torchrun \
+    --nnodes="${NNODES:-1}" \
+    --node_rank="${NODE_RANK:-0}" \
+    --master_addr="${MASTER_ADDR:-localhost}" \
+    --master_port="${MASTER_PORT:-29500}" \
+    --nproc_per_node="${nproc_per_node}" \
     -m verl.trainer.sft_trainer \
     data.train_files="${TRAIN_FILES}" \
     data.val_files="${VAL_FILES}" \
+    data.custom_cls.path=pkg://verl.utils.dataset.conversation_sft_dataset \
+    data.custom_cls.name=ConversationSFTDataset \
     data.messages_key=messages \
+    data.enable_thinking_default="${ENABLE_THINKING}" \
+    data.max_length="${MAX_LENGTH}" \
+    data.truncation=right \
     data.pad_mode=no_padding \
     data.micro_batch_size_per_gpu="${MICRO_BATCH_SIZE_PER_GPU}" \
     data.train_batch_size="${TRAIN_BATCH_SIZE}" \
-    data.ignore_input_ids_mismatch=True \
     optim.lr="${BASE_LR}" \
     "${ENGINE_ARGS[@]}" \
     model.path="${MODEL_PATH}" \

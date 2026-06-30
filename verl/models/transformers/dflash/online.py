@@ -377,8 +377,22 @@ def dflash_train_forward(
 
     sampled = _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device, generator=generator)
     if sampled is None:
-        return None, {}
-    anchor_abs_all, sample_start_all, sample_end_all, keep_all = sampled
+        # No valid anchors in this micro-batch (e.g. the supervised region was
+        # truncated away, or a DP group drew only short / answer-less samples).
+        # Fabricate a single dummy block so the draft forward still runs and the
+        # no-supervised-row path below returns a grad-bearing zero (draft output * 0).
+        # Returning ``None`` here instead leaves the FROZEN-base total loss with no
+        # grad_fn and crashes ``loss.backward()``. The block is kept (so it attends to
+        # its own tokens -> no all-masked-softmax NaN) but ``sample_end=0`` makes every
+        # label invalid, so ``eval_mask`` is empty and no real loss is computed. All SP
+        # ranks share the anchor RNG, so they take this branch together (no desync); a
+        # DP group taking it just contributes a zero draft gradient that step.
+        anchor_abs_all = torch.zeros(1, dtype=torch.long, device=device)
+        sample_start_all = torch.zeros(1, dtype=torch.long, device=device)
+        sample_end_all = torch.zeros(1, dtype=torch.long, device=device)
+        keep_all = torch.ones(1, dtype=torch.bool, device=device)
+    else:
+        anchor_abs_all, sample_start_all, sample_end_all, keep_all = sampled
     n_total = anchor_abs_all.shape[0]
 
     own_idx, partition_mode = _partition_blocks(n_total, sp_size, sp_rank)

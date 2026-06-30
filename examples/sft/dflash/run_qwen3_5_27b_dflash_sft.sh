@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# ============================================================================
+# DFlash drafter SFT from scratch on Qwen3.5-27B -- trains the CE / KL / TV
+# drafters (one full run per loss type, sequentially), frozen base, veomni.
+#
+# This is the multi-node driver: run THIS SAME SCRIPT on every worker node. It
+# reads the rendezvous env (NNODES / NODE_RANK / MASTER_ADDR / MASTER_PORT, with
+# ByteDance ARNOLD_* fallbacks) and launches one distributed torchrun job per
+# loss arm via run_qwen3_5_4b_dflash_sft.sh (model-agnostic; the name says 4b but
+# MODEL_PATH overrides it).
+#
+# Defaults target 4 nodes x 8xH100 (SP=2 -> DP=16): ~0.8 day/arm, ~2.5 days for
+# all three. On 1 node it just runs slower (SP=2 -> DP=4, ~3 days/arm).
+#
+# IMPORTANT (multi-node): MODEL_PATH, DFLASH_DRAFT_PATH and DATA_DIR must be
+# reachable from EVERY node -- either on shared storage (HDFS) or staged at the
+# same local path on each node. Local /opt/tiger paths on one node are NOT visible
+# to the others.
+#
+# Quick scaling check before the full epoch (recommended, ~10 min):
+#   TOTAL_TRAINING_STEPS=10 LOSS_TYPES=ce bash run_qwen3_5_27b_dflash_sft.sh
+# Full run (all three arms):
+#   bash run_qwen3_5_27b_dflash_sft.sh
+# One arm only:
+#   LOSS_TYPES=tv bash run_qwen3_5_27b_dflash_sft.sh
+# ============================================================================
+set -xeuo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+# ---- paths (override via env; must be reachable from all nodes) ----
+MODEL_PATH=${MODEL_PATH:-/opt/tiger/models/Qwen3.5-27B}                 # frozen verifier (the data's source model)
+DFLASH_DRAFT_PATH=${DFLASH_DRAFT_PATH:-/opt/tiger/draft-cfg-qwen3.5-27b} # config-only dir (no weights -> from scratch)
+DATA_DIR=${DATA_DIR:-/mnt/hdfs/fangzhao}                                 # holds data-00000..00015-of-00016.parquet
+OUT_DIR=${OUT_DIR:-/opt/tiger/out}                                      # exported drafter -> $OUT_DIR/dflash-sft-27b-<loss>/global_step_*/dflash
+LOSS_TYPES=${LOSS_TYPES:-"ce kl tv"}                                     # which arms to train, in order
+
+# ---- scale / hyperparameters (num_anchors etc. left at code defaults: NOT tuned) ----
+NPROC=${NPROC:-8}                       # GPUs per node
+SP_SIZE=${SP_SIZE:-2}                    # ulysses sequence-parallel; DP = (NNODES*NPROC)/SP_SIZE
+MAX_LENGTH=${MAX_LENGTH:-16384}          # packed sequence cap (truncation=right)
+TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-256}
+DFLASH_LOSS_BACKEND=${DFLASH_LOSS_BACKEND:-chunked}  # chunked (validated) | triton (faster) | torch
+SAVE_FREQ=${SAVE_FREQ:--1}               # -1 = save only the final drafter; set e.g. 1000 for intermediate/resumable saves
+TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-null}   # null = 1 full epoch; set a small int for a quick check
+
+# ---- multi-node rendezvous (cluster-provided; single-node defaults) ----
+export NNODES=${NNODES:-${ARNOLD_WORKER_NUM:-1}}
+export NODE_RANK=${NODE_RANK:-${ARNOLD_ID:-${RANK:-0}}}
+export MASTER_ADDR=${MASTER_ADDR:-${ARNOLD_WORKER_0_HOST:-localhost}}
+export MASTER_PORT=${MASTER_PORT:-29500}
+
+# ---- env fixes (this machine, local model) ----
+export HF_HUB_OFFLINE=1                                  # model is local; no HF lookups
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # reduce allocator fragmentation
+
+# build the 16-shard train_files list (Hydra list literal)
+TRAIN_FILES="["
+for shard in $(seq -w 0 15); do
+    TRAIN_FILES+="${DATA_DIR}/data-000${shard}-of-00016.parquet,"
+done
+TRAIN_FILES="${TRAIN_FILES%,}]"
+
+for LT in ${LOSS_TYPES}; do
+    echo "===================== DFlash SFT (Qwen3.5-27B): loss_type=${LT} ====================="
+    # Drain GPUs: a prior arm's finished/crashed torchrun leaks ~tens of GB for ~1
+    # min until the driver reaps it; starting the next arm into that OOMs.
+    for _ in $(seq 1 40); do
+        used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | sort -rn | head -1)
+        [ "${used:-0}" -lt 4000 ] && break
+        sleep 15
+    done
+
+    ENGINE=veomni \
+    MODEL_PATH="${MODEL_PATH}" \
+    DFLASH_DRAFT_PATH="${DFLASH_DRAFT_PATH}" \
+    TRAIN_FILES="${TRAIN_FILES}" \
+    VAL_FILES=null \
+    SP_SIZE="${SP_SIZE}" \
+    MAX_LENGTH="${MAX_LENGTH}" \
+    TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE}" \
+    MICRO_BATCH_SIZE_PER_GPU=1 \
+    DFLASH_LOSS_BACKEND="${DFLASH_LOSS_BACKEND}" \
+    DFLASH_LOSS_TYPE="${LT}" \
+    EXPERIMENT_NAME="dflash_sft_27b_${LT}" \
+        bash "${HERE}/run_qwen3_5_4b_dflash_sft.sh" "${NPROC}" "${OUT_DIR}/dflash-sft-27b-${LT}" \
+            trainer.logger='["console"]' \
+            trainer.total_epochs=1 \
+            trainer.total_training_steps="${TOTAL_TRAINING_STEPS}" \
+            trainer.save_freq="${SAVE_FREQ}"
+
+    echo "===================== done: ${LT} -> ${OUT_DIR}/dflash-sft-27b-${LT} ====================="
+done
