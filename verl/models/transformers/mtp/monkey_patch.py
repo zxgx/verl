@@ -81,14 +81,32 @@ def _make_mtp_final_hook(model: nn.Module):
     return hook
 
 
-def _gather_mtp_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
-    """SP-gather the captured base post-final-norm hidden ``(total_nnz, H)``."""
+def _local_mtp_hidden(model: nn.Module) -> torch.Tensor:
+    """The captured base post-final-norm hidden, **as-is** (SP-local under Ulysses).
+
+    Under Ulysses SP the base policy runs sequence-sharded, so this captured tensor is
+    already this rank's local slice ``(parts, H)``; the MTP head consumes it directly
+    (Ulysses-aware attention reconstructs the full sequence internally) instead of
+    gathering the full ``(total_nnz, H)`` student activation.
+    """
     hidden = getattr(model, "_mtp_final_hidden", None)
     if hidden is None:
         raise RuntimeError(
             "MTP training requires the base final hidden state, but no final-norm capture hook "
             "fired. This is an internal error in the MTP patch setup."
         )
+    return hidden
+
+
+def _gather_mtp_hidden(model: nn.Module, inputs: dict) -> torch.Tensor:
+    """SP-gather the captured base hidden to the full sequence ``(total_nnz, H)``.
+
+    Used for the (detached) teacher distribution of ``kl`` / ``tv`` / ``e2e_tv``: a
+    supervised anchor's teacher position can fall in a neighbouring rank's slice, so the
+    teacher hidden must be readable on the global index space. It carries no grad, so
+    the full buffer does not affect the SP gradient scaling.
+    """
+    hidden = _local_mtp_hidden(model)
     sp_size = inputs.get("sp_size", 1)
     sp_group = inputs.get("sp_group", None)
     pad_size = inputs.get("pad_size", 0)
@@ -107,7 +125,9 @@ def _run_mtp_branch(model: nn.Module, output):
     loss_mask_flat = inputs["loss_mask"]
     position_ids = inputs.get("position_ids", None)
 
-    target_hidden = _gather_mtp_hidden(model, inputs)
+    # Student hidden stays SP-local (the head's Ulysses attention reconstructs the full
+    # sequence); the teacher hidden (kl/tv) is gathered to the global index space below.
+    target_hidden = _local_mtp_hidden(model)
 
     embed_module = model.get_input_embeddings()
     out_embed = model.get_output_embeddings()
@@ -131,6 +151,10 @@ def _run_mtp_branch(model: nn.Module, output):
     # their backward recompute, after the base unit may have resharded.
     loss_type = getattr(cfg, "loss_type", "ce")
     lm_head_weight = _full_detach(lm_weight).clone()
+    # kl/tv/e2e_tv read the teacher distribution at (global) label positions that may
+    # live on a neighbouring SP rank, so gather the (detached, grad-free) base hidden to
+    # the full sequence for them; ce needs no teacher.
+    target_final_hidden = _gather_mtp_hidden(model, inputs) if loss_type in ("kl", "tv", "e2e_tv") else None
 
     loss, metrics = mtp_train_forward(
         mtp_module=model.mtp_module,
@@ -145,7 +169,7 @@ def _run_mtp_branch(model: nn.Module, output):
         loss_decay_gamma=getattr(cfg, "loss_decay_gamma", None),
         loss_type=loss_type,
         lm_head_weight=lm_head_weight,
-        target_final_hidden=target_hidden if loss_type in ("kl", "tv", "e2e_tv") else None,
+        target_final_hidden=target_final_hidden,
         kl_direction=getattr(cfg, "kl_direction", "forward"),
         loss_temperature=getattr(cfg, "loss_temperature", 1.0),
         loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),

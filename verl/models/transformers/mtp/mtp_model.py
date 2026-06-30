@@ -55,8 +55,16 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 __all__ = ["Qwen3_5MTPModule", "Qwen3_5MoeMTPModule"]
 
 
-def _flash_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling):
-    """Causal varlen attention over packed tokens via flash-attn.
+def _repeat_kv_packed(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """Repeat KV heads on packed ``(T, n_kv, head_dim)`` -> ``(T, n_kv * n_rep, head_dim)``."""
+    if n_rep == 1:
+        return x
+    t, n_kv, hd = x.shape
+    return x[:, :, None, :].expand(t, n_kv, n_rep, hd).reshape(t, n_kv * n_rep, hd)
+
+
+def _flash_varlen_core(q, k, v, cu_seqlens, max_seqlen, scaling):
+    """Causal varlen attention over packed tokens via flash-attn (GPU).
 
     ``q`` is ``(T, n_heads, head_dim)``; ``k`` / ``v`` are ``(T, n_kv, head_dim)``.
     Returns ``(T, n_heads, head_dim)``.
@@ -68,7 +76,7 @@ def _flash_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling):
     if cu_seqlens.dtype != torch.int32:
         cu_seqlens = cu_seqlens.to(torch.int32)
 
-    out = flash_attn_varlen_func(
+    return flash_attn_varlen_func(
         q,
         k,
         v,
@@ -79,7 +87,95 @@ def _flash_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling):
         softmax_scale=scaling,
         causal=True,
     )
+
+
+def _eager_varlen_core(q, k, v, cu_seqlens, max_seqlen, scaling):
+    """Reference eager causal varlen attention (CPU / no flash-attn).
+
+    Same contract as :func:`_flash_varlen_core`. Used as the CPU fallback so the
+    packed MTP attention -- including the Ulysses all-to-all path -- is unit-testable
+    without a GPU; numerically equivalent to flash for the causal softmax.
+    """
+    del max_seqlen
+    n_heads, n_kv = q.shape[1], k.shape[1]
+    if n_heads != n_kv:
+        k = _repeat_kv_packed(k, n_heads // n_kv)
+        v = _repeat_kv_packed(v, n_heads // n_kv)
+    out = torch.empty_like(q)
+    bounds = cu_seqlens.tolist()
+    for i in range(len(bounds) - 1):
+        s, e = int(bounds[i]), int(bounds[i + 1])
+        if e <= s:
+            continue
+        qi = q[s:e].transpose(0, 1).float()  # (n_heads, L, hd)
+        ki = k[s:e].transpose(0, 1).float()
+        vi = v[s:e].transpose(0, 1).float()
+        scores = torch.matmul(qi, ki.transpose(-1, -2)) * scaling  # (n_heads, L, L)
+        length = e - s
+        causal = torch.triu(torch.ones(length, length, device=q.device, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(causal, float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        out[s:e] = torch.matmul(probs, vi).transpose(0, 1).to(out.dtype)
     return out
+
+
+def _core_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling):
+    """Dispatch packed varlen attention: flash on CUDA, eager elsewhere."""
+    if q.is_cuda:
+        return _flash_varlen_core(q, k, v, cu_seqlens, max_seqlen, scaling)
+    return _eager_varlen_core(q, k, v, cu_seqlens, max_seqlen, scaling)
+
+
+def _ulysses_attention(q, k, v, cu_seqlens, max_seqlen, scaling, sp_size=1, sp_group=None):
+    """Ulysses sequence-parallel wrapper around packed causal varlen attention.
+
+    ``q`` / ``k`` / ``v`` are this rank's **SP-local** packed projections (rotary
+    already applied) of shape ``(local_nnz, n_heads | n_kv, head_dim)``. With SP off
+    this is a plain causal varlen attention. With SP on, it mirrors the base policy's
+    Ulysses attention (``verl.models.transformers.monkey_patch``):
+
+    1. ``repeat_kv`` so the KV-head count is divisible by ``sp_size`` (matches the
+       base's ``max(sp // n_kv, 1)`` rule so flash still sees a valid GQA layout).
+    2. ``gather_seq_scatter_heads``: all-to-all that gathers the full sequence and
+       scatters the head dim -> ``(total_nnz, n_heads / sp, head_dim)``. Passing
+       ``unpadded_dim_size=total_nnz`` trims the SP pad so the flash call runs on the
+       exact global packed sequence with the unsliced ``cu_seqlens`` (no padded varlen
+       bookkeeping needed).
+    3. causal varlen attention over the full sequence (this rank owns a head subset).
+    4. ``gather_heads_scatter_seq``: inverse all-to-all back to ``(local_nnz, n_heads,
+       head_dim)``.
+
+    Because rotary is applied to the local slice *before* the all-to-all and each
+    rank's local positions are its true global positions, the gathered q/k carry the
+    correct global RoPE. The all-to-alls are autograd-aware, so the SP gradient is
+    exact; the ``sp_size`` loss scaling in :func:`online.mtp_train_forward` then makes
+    FSDP's mean over the SP mesh recover the single-rank full-batch gradient (same as
+    the base policy).
+    """
+    if sp_size <= 1 or sp_group is None:
+        return _core_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling)
+
+    from verl.utils.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
+
+    total_nnz = int(cu_seqlens[-1].item())
+    n_kv = k.shape[1]
+    repeats = max(sp_size // n_kv, 1)
+    if repeats > 1:
+        k = _repeat_kv_packed(k, repeats)
+        v = _repeat_kv_packed(v, repeats)
+    if q.shape[1] % sp_size != 0 or k.shape[1] % sp_size != 0:
+        raise ValueError(
+            f"Ulysses SP requires the (possibly kv-repeated) head counts to be divisible by sp_size={sp_size}: "
+            f"got n_heads={q.shape[1]}, n_kv={k.shape[1]}."
+        )
+    # (local_nnz, H, hd) -> (total_nnz, H/sp, hd)
+    q = gather_seq_scatter_heads(q, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
+    k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
+    v = gather_seq_scatter_heads(v, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
+    attn = _core_varlen_attention(q.contiguous(), k.contiguous(), v.contiguous(), cu_seqlens, max_seqlen, scaling)
+    # (total_nnz, H/sp, hd) -> (local_nnz, H, hd)
+    attn = gather_heads_scatter_seq(attn, head_dim=1, seq_dim=0, group=sp_group)
+    return attn
 
 
 class Qwen3_5MTPAttention(nn.Module):
@@ -103,19 +199,23 @@ class Qwen3_5MTPAttention(nn.Module):
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen):
-        total_nnz = hidden_states.shape[0]
+    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_group=None):
+        # ``hidden_states`` is this rank's SP-local slice ``(local_nnz, H)``; rotary is
+        # applied to the local slice (its positions are the true global positions) and
+        # the Ulysses all-to-all in ``_ulysses_attention`` reconstructs the full
+        # sequence for the causal attention before scattering back to local.
+        local_nnz = hidden_states.shape[0]
         if self.attn_output_gate:
             q, gate = torch.chunk(
-                self.q_proj(hidden_states).view(total_nnz, self.num_heads, self.head_dim * 2), 2, dim=-1
+                self.q_proj(hidden_states).view(local_nnz, self.num_heads, self.head_dim * 2), 2, dim=-1
             )
-            gate = gate.reshape(total_nnz, self.num_heads * self.head_dim)
+            gate = gate.reshape(local_nnz, self.num_heads * self.head_dim)
         else:
-            q = self.q_proj(hidden_states).view(total_nnz, self.num_heads, self.head_dim)
+            q = self.q_proj(hidden_states).view(local_nnz, self.num_heads, self.head_dim)
             gate = None
         q = self.q_norm(q)
-        k = self.k_norm(self.k_proj(hidden_states).view(total_nnz, self.num_kv_heads, self.head_dim))
-        v = self.v_proj(hidden_states).view(total_nnz, self.num_kv_heads, self.head_dim)
+        k = self.k_norm(self.k_proj(hidden_states).view(local_nnz, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(hidden_states).view(local_nnz, self.num_kv_heads, self.head_dim)
 
         cos, sin = position_embeddings
         # apply_rotary_pos_emb expects (B, n_heads, S, D) + cos/sin (B, S, rot).
@@ -125,8 +225,10 @@ class Qwen3_5MTPAttention(nn.Module):
         q = q.squeeze(0).transpose(0, 1).contiguous()
         k = k.squeeze(0).transpose(0, 1).contiguous()
 
-        attn = _flash_varlen_attention(q, k, v.contiguous(), cu_seqlens, max_seqlen, self.scaling)
-        attn = attn.reshape(total_nnz, self.num_heads * self.head_dim)
+        attn = _ulysses_attention(
+            q, k, v.contiguous(), cu_seqlens, max_seqlen, self.scaling, sp_size=sp_size, sp_group=sp_group
+        )
+        attn = attn.reshape(local_nnz, self.num_heads * self.head_dim)
         if gate is not None:
             attn = attn * torch.sigmoid(gate)
         return self.o_proj(attn)
@@ -142,10 +244,13 @@ class Qwen3_5MTPLayer(nn.Module):
         self.input_layernorm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen):
+    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_rank=0, sp_group=None):
+        del sp_rank  # dense MLP is per-token; only the attention needs the SP context.
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, position_embeddings, cu_seqlens, max_seqlen)
+        hidden_states = self.self_attn(
+            hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=sp_size, sp_group=sp_group
+        )
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
@@ -217,15 +322,24 @@ class Qwen3_5MTPModule(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         position_ids: Optional[torch.Tensor] = None,
+        sp_size: int = 1,
+        sp_rank: int = 0,
+        sp_group=None,
     ) -> torch.Tensor:
-        total_nnz = target_hidden.shape[0]
+        # ``target_hidden`` / ``next_embedding`` / ``position_ids`` are this rank's
+        # SP-local slice; the layer's Ulysses attention reconstructs the full sequence
+        # internally, so only the local slice is materialized here.
+        local_nnz = target_hidden.shape[0]
         embed = self.pre_fc_norm_embedding(next_embedding)
         hidden = self.pre_fc_norm_hidden(target_hidden)
         hidden_states = self.fc(torch.cat([embed, hidden], dim=-1))
 
-        position_embeddings = self._build_position_embeddings(hidden_states, position_ids, total_nnz)
+        position_embeddings = self._build_position_embeddings(hidden_states, position_ids, local_nnz)
         for layer in self.layers:
-            hidden_states = layer(hidden_states, position_embeddings, cu_seqlens, max_seqlen)
+            hidden_states = layer(
+                hidden_states, position_embeddings, cu_seqlens, max_seqlen,
+                sp_size=sp_size, sp_rank=sp_rank, sp_group=sp_group,
+            )
         return self.norm(hidden_states)
 
 
@@ -287,19 +401,21 @@ class Qwen3_5MoeMTPAttention(nn.Module):
         self.q_norm = rms_norm_cls(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = rms_norm_cls(self.head_dim, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen):
-        total_nnz = hidden_states.shape[0]
+    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_group=None):
+        # See Qwen3_5MTPAttention.forward: ``hidden_states`` is the SP-local slice and
+        # the Ulysses all-to-all reconstructs the full sequence for causal attention.
+        local_nnz = hidden_states.shape[0]
         if self.attn_output_gate:
             q, gate = torch.chunk(
-                self.q_proj(hidden_states).view(total_nnz, self.num_heads, self.head_dim * 2), 2, dim=-1
+                self.q_proj(hidden_states).view(local_nnz, self.num_heads, self.head_dim * 2), 2, dim=-1
             )
-            gate = gate.reshape(total_nnz, self.num_heads * self.head_dim)
+            gate = gate.reshape(local_nnz, self.num_heads * self.head_dim)
         else:
-            q = self.q_proj(hidden_states).view(total_nnz, self.num_heads, self.head_dim)
+            q = self.q_proj(hidden_states).view(local_nnz, self.num_heads, self.head_dim)
             gate = None
         q = self.q_norm(q)
-        k = self.k_norm(self.k_proj(hidden_states).view(total_nnz, self.num_kv_heads, self.head_dim))
-        v = self.v_proj(hidden_states).view(total_nnz, self.num_kv_heads, self.head_dim)
+        k = self.k_norm(self.k_proj(hidden_states).view(local_nnz, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(hidden_states).view(local_nnz, self.num_kv_heads, self.head_dim)
 
         cos, sin = position_embeddings
         q, k = self._apply_rotary(
@@ -308,8 +424,10 @@ class Qwen3_5MoeMTPAttention(nn.Module):
         q = q.squeeze(0).transpose(0, 1).contiguous()
         k = k.squeeze(0).transpose(0, 1).contiguous()
 
-        attn = _flash_varlen_attention(q, k, v.contiguous(), cu_seqlens, max_seqlen, self.scaling)
-        attn = attn.reshape(total_nnz, self.num_heads * self.head_dim)
+        attn = _ulysses_attention(
+            q, k, v.contiguous(), cu_seqlens, max_seqlen, self.scaling, sp_size=sp_size, sp_group=sp_group
+        )
+        attn = attn.reshape(local_nnz, self.num_heads * self.head_dim)
         if gate is not None:
             attn = attn * torch.sigmoid(gate)
         return self.o_proj(attn)
@@ -325,21 +443,27 @@ class Qwen3_5MoeMTPLayer(nn.Module):
         self.input_layernorm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen):
+    def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_rank=0, sp_group=None):
+        del sp_rank  # the SP-local slice is the layer input; only attention needs sp ctx.
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, position_embeddings, cu_seqlens, max_seqlen)
+        # Ulysses-aware attention: the all-to-all reconstructs the full sequence for the
+        # causal attention, so each rank only materializes its SP-local q/k/v slice.
+        hidden_states = self.self_attn(
+            hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=sp_size, sp_group=sp_group
+        )
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        # The sparse block expects (batch, seq, hidden); the MTP head runs on a
-        # single packed sequence, so add/drop a unit batch axis. VeOmni's patched
-        # block returns a bare tensor; HF returns (output, router_logits).
+        # The whole layer runs on this rank's SP-local token slice, so the sparse-MoE
+        # block's expert-parallel all-to-all naturally sees the base policy's per-rank
+        # token distribution (no extra slice/gather, no sp_size-fold redundant experts).
+        # The block expects (batch, seq, hidden); VeOmni's patched block returns a bare
+        # tensor while HF returns (output, router_logits).
         mlp_out = self.mlp(hidden_states.unsqueeze(0))
         if isinstance(mlp_out, tuple):
             mlp_out = mlp_out[0]
-        hidden_states = mlp_out.squeeze(0)
-        return residual + hidden_states
+        return residual + mlp_out.squeeze(0)
 
 
 class Qwen3_5MoeMTPModule(nn.Module):
@@ -421,13 +545,20 @@ class Qwen3_5MoeMTPModule(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         position_ids: Optional[torch.Tensor] = None,
+        sp_size: int = 1,
+        sp_rank: int = 0,
+        sp_group=None,
     ) -> torch.Tensor:
-        total_nnz = target_hidden.shape[0]
+        # SP-local slice in, SP-local slice out (see Qwen3_5MTPModule.forward).
+        local_nnz = target_hidden.shape[0]
         embed = self.pre_fc_norm_embedding(next_embedding)
         hidden = self.pre_fc_norm_hidden(target_hidden)
         hidden_states = self.fc(torch.cat([embed, hidden], dim=-1))
 
-        position_embeddings = self._build_position_embeddings(hidden_states, position_ids, total_nnz)
+        position_embeddings = self._build_position_embeddings(hidden_states, position_ids, local_nnz)
         for layer in self.layers:
-            hidden_states = layer(hidden_states, position_embeddings, cu_seqlens, max_seqlen)
+            hidden_states = layer(
+                hidden_states, position_embeddings, cu_seqlens, max_seqlen,
+                sp_size=sp_size, sp_rank=sp_rank, sp_group=sp_group,
+            )
         return self.norm(hidden_states)

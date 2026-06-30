@@ -2,7 +2,7 @@
 set -xeuo pipefail
 
 # ---- user-adjustable ----
-data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-raw-v2}
+data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 
 nnodes=${nnodes:-1}
@@ -17,23 +17,14 @@ exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 
-# ===================================== Debugging (Cursor / VS Code) =====================================
-debug=${debug:-0}
-if [ "$debug" = "1" ]; then
-    export VERL_DEBUGPY=1
-    export VERL_DEBUGPY_HOST=${VERL_DEBUGPY_HOST:-0.0.0.0}
-    export VERL_DEBUGPY_PORT=${VERL_DEBUGPY_PORT:-5678}
-    export VERL_DEBUGPY_RANK=${VERL_DEBUGPY_RANK:-0}
-fi
-
 # ===================================== MTP =====================================
-mtp_lr=${mtp_lr:-6e-4}
+mtp_lr=${mtp_lr:-3.5e-5}
 mtp_weight_decay=${mtp_weight_decay:-0.0}
 mtp_loss_coef=${mtp_loss_coef:-1.0}
-mtp_loss_type=${mtp_loss_type:-ce}
+mtp_loss_type=${mtp_loss_type:-e2e_tv}
 mtp_kl_direction=${mtp_kl_direction:-forward}
 mtp_loss_backend=${mtp_loss_backend:-triton}
-mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-3}
+mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-5}
 mtp_loss_decay_gamma=${mtp_loss_decay_gamma:-}
 mtp_from_scratch=${mtp_from_scratch:-True}
 
@@ -46,16 +37,16 @@ train_files="${train_files%,}]"
 
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
-max_length=${max_length:-4096}
+max_length=${max_length:-65536}
 max_token_len_per_gpu=${max_token_len_per_gpu:-8192}
 train_batch_size=${train_batch_size:-256}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
 lr_warmup_steps_ratio=${lr_warmup_steps_ratio:-0.03}
-total_epochs=${total_epochs:-1}
-total_training_steps=${total_training_steps:-20}
-save_freq=${save_freq:-200}
+total_epochs=${total_epochs:-6}
+total_training_steps=${total_training_steps:-null}
+save_freq=${save_freq:-1000}
 test_freq=${test_freq:--1}
 
 # MTP head config. enable_train=True + freeze_base=True => drafter-only SFT.
@@ -118,7 +109,7 @@ ENGINE=(
     optim.lr=$mtp_lr
     optim.weight_decay=$mtp_weight_decay
     optim.lr_warmup_steps_ratio=$lr_warmup_steps_ratio
-    optim.lr_scheduler_type=cosine
+    optim.lr_scheduler_type=constant
     optim.clip_grad=1.0
 )
 

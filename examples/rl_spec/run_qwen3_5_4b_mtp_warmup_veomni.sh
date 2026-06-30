@@ -25,14 +25,31 @@ if [ "$debug" = "1" ]; then
     export VERL_DEBUGPY_RANK=${VERL_DEBUGPY_RANK:-0}
 fi
 
+# ===================================== Torch Profiler =====================================
+# Enable with: profile=1 bash run_...sh   (optionally profile_start/profile_end/profile_contents)
+profile=${profile:-0}
+profile_start=${profile_start:-5}
+profile_end=${profile_end:-6}
+profile_contents=${profile_contents:-[cuda,cpu,stack]}
+PROFILER=()
+if [ "$profile" = "1" ]; then
+    PROFILER=(
+        trainer.profile_interval=[$profile_start,$profile_end]
+        profiler.enable=True
+        profiler.tool=torch
+        profiler.tool_config.torch.contents=$profile_contents
+        profiler.ranks=[0]
+    )
+fi
+
 # ===================================== MTP =====================================
-mtp_lr=${mtp_lr:-6e-4}
+mtp_lr=${mtp_lr:-3.5e-5}
 mtp_weight_decay=${mtp_weight_decay:-0.0}
 mtp_loss_coef=${mtp_loss_coef:-1.0}
-mtp_loss_type=${mtp_loss_type:-ce}
+mtp_loss_type=${mtp_loss_type:-e2e_tv}
 mtp_kl_direction=${mtp_kl_direction:-forward}
 mtp_loss_backend=${mtp_loss_backend:-triton}
-mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-3}
+mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-5}
 mtp_loss_decay_gamma=${mtp_loss_decay_gamma:-}
 mtp_from_scratch=${mtp_from_scratch:-True}
 
@@ -53,7 +70,7 @@ train_max_samples=${train_max_samples:--1}
 # ===================================== Optim/Trainer =====================================
 lr_warmup_steps_ratio=${lr_warmup_steps_ratio:-0.03}
 total_epochs=${total_epochs:-1}
-total_training_steps=${total_training_steps:-20}
+total_training_steps=${total_training_steps:-10}
 save_freq=${save_freq:-200}
 test_freq=${test_freq:--1}
 
@@ -116,7 +133,7 @@ ENGINE=(
     optim.lr=$mtp_lr
     optim.weight_decay=$mtp_weight_decay
     optim.lr_warmup_steps_ratio=$lr_warmup_steps_ratio
-    optim.lr_scheduler_type=cosine
+    optim.lr_scheduler_type=constant
     optim.clip_grad=1.0
 )
 
@@ -148,4 +165,5 @@ torchrun \
     "${MTP_CONFIG[@]}" \
     "${ENGINE[@]}" \
     "${TRAINER[@]}" \
+    "${PROFILER[@]}" \
     "$@" 2>&1 | tee logs/qwen3_5-4b-mtp-warmup-${start_time}.log

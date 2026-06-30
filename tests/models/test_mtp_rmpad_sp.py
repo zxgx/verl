@@ -13,26 +13,38 @@
 # limitations under the License.
 """Correctness tests for the rmpad-native + sequence-parallel MTP draft training.
 
-These target the packed (remove-padding) MTP training path in
-``verl/models/transformers/mtp/online.py``:
+These target the packed (remove-padding) **fully SP-local** (Ulysses) MTP training
+path in ``verl/models/transformers/mtp/{online,mtp_model}.py``:
 
 1. ``test_sample_ends_bounds_match_old_geometry`` -- the optimized
    ``_packed_sample_ends`` bounds check is identical to the previous
    ``rel_pos < seg_len - label_off`` formulation (CPU, regression for the
    geometry clean-up).
-2. ``test_partition_positions_disjoint_and_complete`` -- the strided SP anchor
-   partition is disjoint, complete, and falls back to replication for short
+2. ``test_partition_positions_disjoint_and_complete`` -- the contiguous SP anchor
+   partition is disjoint, complete, contiguous (aligned with the base policy's
+   ``slice_input_tensor`` SP slice), and falls back to replication for short
    sequences (CPU).
-3. ``test_sp_partition_gradient_equivalence_cpu`` -- under the anchor-partition
-   SP scheme ``mean_over_sp(grad(loss_r))`` equals the single-rank full-batch MTP
-   gradient and SP-reduced metrics match the full-batch metrics, exercised with a
-   CPU stand-in module over a gloo group (no GPU needed).
-4. ``test_sp_partition_gradient_equivalence_gpu`` -- the same equivalence with the
-   real :class:`Qwen3_5MTPModule` (flash-attn) over an nccl group (>= 2 GPUs).
-5. EP / MoE fail-closed guards.
+3. ``test_ulysses_attention_equivalence_cpu`` -- the new Ulysses-aware MTP attention
+   (``mtp_model._ulysses_attention``, eager CPU core): running it on each rank's
+   SP-local q/k/v slice (with the all-to-all gather/scatter) is forward-identical to
+   the full-sequence attention, and the gradient w.r.t. each rank's local q/k/v slice
+   equals the matching slice of the full-sequence gradient. This is the long-sequence
+   optimization -- attention compute / activations scale ~1/sp.
+4. ``test_sp_partition_gradient_equivalence_cpu`` -- end-to-end: feeding each rank its
+   SP-local ``target_hidden`` slice, ``mean_over_sp(grad(loss_r))`` equals the
+   single-rank full-batch MTP gradient and SP-reduced metrics match, over a gloo group.
+5. ``test_sp_partition_gradient_equivalence_gpu`` -- the same equivalence with the real
+   :class:`Qwen3_5MTPModule` incl. the real flash Ulysses attention (nccl, >= 2 GPUs).
+6. ``test_moe_sp_partition_gradient_equivalence_cpu`` -- the MoE head runs its
+   expert-parallel block directly on each rank's SP-local token slice; the SP gradient
+   (incl. the expert block) matches the single-rank full-batch gradient. This is what
+   keeps VeOmni FSDP + SP + EP consistent for the Qwen3.5-MoE MTP head.
+7. EP / MoE fail-closed guards.
 
 The SP tests simulate FSDP's mean-reduction over the ``dp_shard x sp`` mesh by
-all-reducing the (replicated) draft gradients and dividing by the world size.
+all-reducing the (replicated) draft gradients and dividing by the world size; the
+per-rank loss is scaled by ``sp_size`` inside ``mtp_train_forward`` so the mean recovers
+the full-batch gradient.
 """
 
 import os
@@ -68,9 +80,32 @@ class _StubMTP(nn.Module):
         self.fc = nn.Linear(2 * h, h, bias=False)
         self.proj = nn.Linear(h, h, bias=False)
 
-    def forward(self, next_embedding, target_hidden, cu_seqlens, max_seqlen, position_ids=None):
+    def forward(
+        self, next_embedding, target_hidden, cu_seqlens, max_seqlen, position_ids=None,
+        sp_size=1, sp_rank=0, sp_group=None,
+    ):
+        # Dense stand-in: no expert block, so it runs replicated on the full sequence
+        # and ignores the SP context (mirrors Qwen3_5MTPModule.forward).
+        del sp_size, sp_rank, sp_group
         x = self.fc(torch.cat([self.pre_e(next_embedding), self.pre_h(target_hidden)], dim=-1))
         return self.proj(torch.tanh(x))
+
+
+def _sp_local_slice(x, world_size, rank, dim=0):
+    """This rank's contiguous SP slice of ``x`` (zero-padded to ``parts * world``).
+
+    Mirrors the base policy's Ulysses slice (and ``online._sp_pad_slice``): the new
+    contract feeds ``mtp_train_forward`` this rank's local ``target_hidden`` rather than
+    the full sequence.
+    """
+    total = x.size(dim)
+    parts = (total + world_size - 1) // world_size
+    full = parts * world_size
+    if full > total:
+        shape = list(x.shape)
+        shape[dim] = full - total
+        x = torch.cat([x, x.new_zeros(shape)], dim=dim)
+    return x.narrow(dim, rank * parts, parts).contiguous()
 
 
 def _make_inputs(device="cpu", seed=1):
@@ -129,7 +164,7 @@ def test_sample_ends_bounds_match_old_geometry():
 
 
 # --------------------------------------------------------------------------- #
-# 2. strided SP partition (CPU)                                               #
+# 2. contiguous SP partition (CPU)                                            #
 # --------------------------------------------------------------------------- #
 
 
@@ -146,6 +181,19 @@ def test_partition_positions_disjoint_and_complete(sp_size):
     # Exactly one rank owns each position (disjoint + complete).
     assert torch.equal(stacked.sum(dim=0), torch.ones(total_nnz, dtype=torch.long))
 
+    # The partition must be *contiguous* and aligned with slice_input_tensor's chunking
+    # (parts = ceil(total / sp); chunk r = [r*parts, (r+1)*parts)). This alignment is
+    # what keeps the EP-sharded MoE expert gradients correct (the MoE head runs the
+    # expert block on the same per-rank SP-local token slice).
+    parts = (total_nnz + sp_size - 1) // sp_size
+    for r, m in enumerate(masks):
+        owned = m.nonzero(as_tuple=True)[0]
+        if owned.numel():
+            assert owned.min().item() == r * parts
+            assert owned.max().item() < (r + 1) * parts
+            # contiguous run, no gaps
+            assert torch.equal(owned, torch.arange(owned.min(), owned.max() + 1))
+
 
 def test_partition_positions_replicates_when_too_short():
     arange = torch.arange(3)
@@ -156,7 +204,129 @@ def test_partition_positions_replicates_when_too_short():
 
 
 # --------------------------------------------------------------------------- #
-# 3. SP-partition gradient equivalence (CPU, gloo)                            #
+# 3. Ulysses-aware attention                                                   #
+#    (a) eager CPU core matches an independent SDPA reference (single process) #
+#    (b) SP-local Ulysses attention == full-sequence attention, fwd + bwd      #
+#        (nccl, >= 2 GPUs -- gloo has no all-to-all).                          #
+# --------------------------------------------------------------------------- #
+
+
+def test_eager_varlen_core_matches_sdpa_cpu():
+    """The CPU eager varlen core (used when flash-attn is unavailable) implements the
+    same causal GQA attention as a reference ``scaled_dot_product_attention``."""
+    from verl.models.transformers.mtp.mtp_model import _eager_varlen_core
+
+    torch.manual_seed(0)
+    cu = torch.tensor([0, 5, 12], dtype=torch.int64)
+    total, n_heads, n_kv, head_dim = 12, 4, 2, 8
+    q = torch.randn(total, n_heads, head_dim)
+    k = torch.randn(total, n_kv, head_dim)
+    v = torch.randn(total, n_kv, head_dim)
+    scaling = head_dim**-0.5
+
+    out = _eager_varlen_core(q, k, v, cu, total, scaling)
+
+    rep = n_heads // n_kv
+    ref = torch.empty_like(q)
+    for i in range(len(cu) - 1):
+        s, e = int(cu[i]), int(cu[i + 1])
+        qi = q[s:e].transpose(0, 1)  # (n_heads, L, hd)
+        ki = k[s:e].repeat_interleave(rep, dim=1).transpose(0, 1)
+        vi = v[s:e].repeat_interleave(rep, dim=1).transpose(0, 1)
+        oi = F.scaled_dot_product_attention(qi, ki, vi, is_causal=True, scale=scaling)
+        ref[s:e] = oi.transpose(0, 1)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+
+
+def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_dim):
+    import torch.distributed as dist
+
+    import verl.models.transformers.mtp.mtp_model as mm
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    try:
+        # Force the fp32 eager core so the all-to-all + gather/scatter + repeat_kv wiring
+        # is tested *exactly* (flash only supports fp16/bf16; its noise would mask wiring
+        # bugs). The real flash Ulysses path is covered by the bf16 module test below.
+        mm._core_varlen_attention = mm._eager_varlen_core
+        scaling = head_dim**-0.5
+        cu_seqlens = torch.tensor([0, total_nnz * 4 // 10, total_nnz], dtype=torch.int64, device=device)
+
+        def _qkv():
+            torch.manual_seed(7)  # identical full q/k/v on every rank
+            q = torch.randn(total_nnz, n_heads, head_dim, device=device)
+            k = torch.randn(total_nnz, n_kv, head_dim, device=device)
+            v = torch.randn(total_nnz, n_kv, head_dim, device=device)
+            return q, k, v
+
+        # (a) full-sequence reference attention (sp off).
+        qf, kf, vf = (t.detach().requires_grad_(True) for t in _qkv())
+        out_full = mm._ulysses_attention(qf, kf, vf, cu_seqlens, total_nnz, scaling, sp_size=1, sp_group=None)
+        out_full.sum().backward()
+
+        # (b) SP-local Ulysses attention: feed this rank its contiguous q/k/v slice.
+        q0, k0, v0 = _qkv()
+        ql = _sp_local_slice(q0, world_size, rank).detach().requires_grad_(True)
+        kl = _sp_local_slice(k0, world_size, rank).detach().requires_grad_(True)
+        vl = _sp_local_slice(v0, world_size, rank).detach().requires_grad_(True)
+        out_sp = mm._ulysses_attention(
+            ql, kl, vl, cu_seqlens, total_nnz, scaling, sp_size=world_size, sp_group=dist.group.WORLD
+        )
+        # backward is a collective (the all-to-all aggregates per-rank output grads);
+        # every rank must call it together.
+        out_sp.sum().backward()
+
+        parts = (total_nnz + world_size - 1) // world_size
+        lo = rank * parts
+        valid = max(0, min(parts, total_nnz - lo))  # non-pad local rows for this rank
+        if valid == 0:
+            return
+
+        # forward: this rank's local output == the matching slice of the full output.
+        torch.testing.assert_close(
+            out_sp[:valid], out_full[lo : lo + valid], rtol=1e-4, atol=1e-5,
+            msg=f"rank {rank}: Ulysses attention forward mismatch",
+        )
+        # backward: grad on the local q/k/v slice == the matching slice of the full grad
+        # (the backward all-to-all reconstructs the full output grad per head subset).
+        for name, gl, gf in (("q", ql.grad, qf.grad), ("k", kl.grad, kf.grad), ("v", vl.grad, vf.grad)):
+            torch.testing.assert_close(
+                gl[:valid], gf[lo : lo + valid], rtol=1e-4, atol=1e-5,
+                msg=f"rank {rank}: Ulysses attention grad mismatch for {name}",
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Ulysses attention SP test requires >= 2 GPUs")
+@pytest.mark.parametrize(
+    "world_size,n_heads,n_kv",
+    [
+        (2, 4, 2),  # GQA, n_kv >= sp
+    ],
+)
+def test_ulysses_attention_equivalence_gpu(world_size, n_heads, n_kv):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"needs >= {world_size} GPUs")
+    total_nnz = 17  # not divisible by world -> exercises the SP pad / unpad path
+    head_dim = 8
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(
+        _ulysses_attn_worker,
+        args=(world_size, port, total_nnz, n_heads, n_kv, head_dim),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 4. SP-partition gradient equivalence (CPU, gloo)                            #
 # --------------------------------------------------------------------------- #
 
 
@@ -210,10 +380,12 @@ def _sp_cpu_worker(rank, world_size, port, loss_type, num_steps):
         loss_full.backward()
         grads_full = _collect_grads(mtp)
 
-        # (b) anchor-partitioned SP run on this rank.
+        # (b) anchor-partitioned SP run on this rank. New contract: target_hidden is
+        # this rank's SP-local slice (the base captures it sequence-sharded).
+        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank))
         mtp.zero_grad(set_to_none=True)
         loss_p, metrics_p = mtp_train_forward(
-            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **common
+            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **sp_common
         )
         loss_p.backward()
         grads_p = _collect_grads(mtp)
@@ -303,8 +475,13 @@ def _sp_gpu_worker(rank, world_size, port, num_steps):
         loss_full.backward()
         grads_full = _collect_grads(mtp)
 
+        # New contract: feed this rank its SP-local target_hidden slice (positions are
+        # the full sequence; mtp_train_forward slices them to the local chunk).
+        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank))
         mtp.zero_grad(set_to_none=True)
-        loss_p, metrics_p = mtp_train_forward(sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **common)
+        loss_p, metrics_p = mtp_train_forward(
+            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **sp_common
+        )
         loss_p.backward()
         grads_p = _collect_grads(mtp)
 
@@ -335,6 +512,114 @@ def test_sp_partition_gradient_equivalence_gpu(num_steps):
         s.bind(("", 0))
         port = s.getsockname()[1]
     torch.multiprocessing.spawn(_sp_gpu_worker, args=(world_size, port, num_steps), nprocs=world_size, join=True)
+
+
+# --------------------------------------------------------------------------- #
+# 6. MoE head SP-local expert block: grad equivalence (CPU, gloo) -- the MoE   #
+#    block runs directly on each rank's SP-local token slice, and the          #
+#    contiguous loss partition keeps the expert-parallel MoE MTP head correct. #
+# --------------------------------------------------------------------------- #
+
+
+class _StubMoeMTP(nn.Module):
+    """MoE-style stand-in honouring the ``Qwen3_5MoeMTPModule.forward`` contract.
+
+    Same dense ``fc`` / norm structure as :class:`_StubMTP`, plus a per-token "expert"
+    MLP. Under the fully SP-local design the whole module (incl. the expert block) runs
+    on this rank's SP-local token slice -- exactly mirroring ``Qwen3_5MoeMTPLayer``,
+    whose sparse-MoE block now runs directly on the local slice (no slice/gather). A
+    plain ``nn.Linear`` is a faithful stand-in because the block is per-token; a
+    replicated Linear lets the test assert grad equivalence via FSDP's mean over the SP
+    mesh. The ``sp_*`` args are accepted (and ignored) for signature parity, since the
+    layer input is already this rank's slice.
+    """
+
+    def __init__(self, h=HIDDEN):
+        super().__init__()
+        self.pre_e = nn.LayerNorm(h)
+        self.pre_h = nn.LayerNorm(h)
+        self.fc = nn.Linear(2 * h, h, bias=False)
+        self.expert = nn.Linear(h, h, bias=False)
+
+    def forward(
+        self, next_embedding, target_hidden, cu_seqlens, max_seqlen, position_ids=None,
+        sp_size=1, sp_rank=0, sp_group=None,
+    ):
+        del sp_size, sp_rank, sp_group  # layer input is already the SP-local slice
+        x = self.fc(torch.cat([self.pre_e(next_embedding), self.pre_h(target_hidden)], dim=-1))
+        return self.expert(torch.tanh(x))
+
+
+def _moe_sp_cpu_worker(rank, world_size, port, loss_type, num_steps):
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cpu")
+        torch.manual_seed(0)
+        mtp = _StubMoeMTP().to(device=device, dtype=torch.float32)
+        embed_fn, logits_fn, lm_w = _frozen_embed_and_lm(device=device)
+        input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs(device=device)
+        torch.manual_seed(123)
+        tfh = torch.randn(input_ids.shape[0], HIDDEN, device=device)
+        common = dict(
+            mtp_module=mtp,
+            input_ids=input_ids,
+            target_hidden=target_hidden,
+            loss_mask=loss_mask,
+            cu_seqlens=cu_seqlens,
+            embed_fn=embed_fn,
+            logits_fn=logits_fn,
+            **_forward_kwargs(loss_type, num_steps, lm_w, tfh),
+        )
+
+        # (a) single-rank full-batch reference: expert block runs on the full sequence.
+        mtp.zero_grad(set_to_none=True)
+        loss_full, metrics_full = mtp_train_forward(sp_size=1, sp_rank=0, sp_group=None, **common)
+        loss_full.backward()
+        grads_full = _collect_grads(mtp)
+
+        # (b) SP run: the expert block runs directly on this rank's SP-local token slice
+        # and the loss supervises the matching contiguous chunk.
+        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank))
+        mtp.zero_grad(set_to_none=True)
+        loss_p, metrics_p = mtp_train_forward(
+            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **sp_common
+        )
+        loss_p.backward()
+        grads_p = _collect_grads(mtp)
+
+        # FSDP mean over the SP dim: all-reduce(SUM)/world. Must match full-batch for
+        # BOTH the dense params (fc / norms) and the expert block param -- the latter is
+        # the property that keeps EP-sharded experts correct under SP.
+        assert "expert.weight" in grads_full
+        for name in grads_full:
+            g = grads_p.get(name, torch.zeros_like(grads_full[name]))
+            dist.all_reduce(g, op=dist.ReduceOp.SUM)
+            g = g / world_size
+            torch.testing.assert_close(
+                g, grads_full[name], rtol=1e-4, atol=1e-5, msg=f"rank {rank}: grad mismatch for {name}"
+            )
+        for key, val in metrics_full.items():
+            assert abs(metrics_p[key] - val) < 1e-4, f"rank {rank}: metric {key} {metrics_p[key]} vs {val}"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("loss_type", ["ce", "tv"])
+@pytest.mark.parametrize("num_steps", [1, 3])
+def test_moe_sp_partition_gradient_equivalence_cpu(loss_type, num_steps):
+    """MoE head: SP slice/gather + contiguous loss partition reproduces the
+    single-rank full-batch gradient for the expert block AND the dense params."""
+    world_size = 3
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(
+        _moe_sp_cpu_worker, args=(world_size, port, loss_type, num_steps), nprocs=world_size, join=True
+    )
 
 
 # --------------------------------------------------------------------------- #

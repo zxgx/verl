@@ -45,22 +45,37 @@ the per-depth TV distances into the multi-step acceptance objective (Eq. 13).
 
 The supervision / loss helpers are shared with DFlash
 (``verl/models/transformers/draft_loss.py``) so ``loss_type`` ``ce`` / ``kl`` /
-``tv`` behave identically across the two speculative heads. Under Ulysses SP the
-caller gathers the base hidden states to the full sequence (so the single MTP
-layer's causal attention sees the whole context), and the *expensive* per-token
-loss -- the vocab projection + CE/KL/TV, which dominates cost/memory for a head
-over a ~150k vocab -- is **partitioned across the SP group**: each rank
-supervises a strided slice of the anchor positions, the global supervised-token
-count is all-reduced, and the per-rank loss is scaled by ``sp_size`` so FSDP's
-mean reduction over the ``dp_shard x sp`` mesh recovers the single-rank
-full-batch gradient (this mirrors the DFlash draft head). The single attention
-layer's forward is still computed on the full sequence per rank (a subset of
-causal queries cannot be cheaply expressed in the packed flash-varlen layout),
-but that layer is tiny relative to the partitioned vocab loss.
+``tv`` behave identically across the two speculative heads.
 
-Expert parallelism is **not** supported for the MTP head: it is dense-only and
-FSDP-sharded (see ``builder._assert_dense_base`` / the engine ``_build_mtp``
-guard); MoE bases and ``expert_parallel_size > 1`` are rejected up front.
+Sequence parallel (Ulysses) + expert parallel (EP):
+
+The MTP head is fully sequence-parallel, mirroring the base policy so it scales to
+long (e.g. 64k+) sequences:
+
+* ``target_hidden`` is the base's **SP-local** slice ``(parts, H)`` (the engine no
+  longer gathers it). Next-token embeddings and (m)RoPE positions are sliced to the
+  same contiguous chunk, so the whole module -- ``fc`` / norms / attention / MLP --
+  runs on ``parts = ceil(total_nnz / sp)`` tokens per rank. The full ``(total_nnz, H)``
+  student activation is never materialized.
+* The attention is **Ulysses-aware** (``mtp_model._ulysses_attention``): rotary is
+  applied to the local slice, then an all-to-all gathers the full sequence and scatters
+  the head dim so each rank runs causal flash-varlen over the full context with a
+  ``n_heads / sp`` head subset, then an inverse all-to-all returns the local slice.
+  This is the same pattern the base policy uses, so attention compute / activation
+  memory scale ~``1/sp``.
+* For a **MoE base** the sparse-MoE block runs directly on the SP-local tokens, so its
+  expert-parallel all-to-all sees exactly the base policy's per-rank token distribution
+  (no ``sp_size``-fold redundant expert compute / gradient). EP is wired by the engine's
+  MoE shard fn (``_mtp_moe_shard_fn``); the dense head simply has no expert block.
+* The per-token vocab loss (vocab projection + CE/KL/TV) is computed only on this rank's
+  contiguous anchor chunk (``_partition_positions``); the global supervised-token count
+  is all-reduced and the per-rank loss is scaled by ``sp_size`` so FSDP's mean over the
+  ``dp_shard x sp`` mesh recovers the single-rank full-batch gradient (for both dense and
+  EP-sharded params, since each rank contributes its disjoint token slice exactly once).
+* For ``kl`` / ``tv`` / ``e2e_tv`` the (detached) teacher hidden is gathered to the full
+  sequence by the caller, because a supervised anchor's teacher position can fall in a
+  neighbouring rank's slice; this is a grad-free buffer so it does not affect scaling.
+  A micro-batch shorter than the SP group falls back to gathering + replicated compute.
 """
 
 from typing import Callable, Optional
@@ -84,17 +99,28 @@ def _packed_sample_ends(cu_seqlens: torch.Tensor) -> torch.Tensor:
 
 
 def _partition_positions(total_nnz: int, sp_size: int, sp_rank: int, arange: torch.Tensor):
-    """Strided split of anchor positions across the SP group.
+    """Contiguous split of anchor positions across the SP group.
 
     Returns ``(own_mask, partition_mode)``. ``own_mask`` is a ``(total_nnz,)``
-    boolean selecting this rank's anchors (``pos % sp_size == sp_rank``); it is
-    ``None`` when partitioning is disabled. We fall back to replication
-    (``partition_mode=False``) when SP is off or the sequence is shorter than the
-    SP group, so no rank is ever left without a supervised anchor / backward op.
+    boolean selecting this rank's anchors -- the contiguous chunk
+    ``[sp_rank * parts, (sp_rank + 1) * parts)`` where ``parts = ceil(total_nnz /
+    sp_size)``; it is ``None`` when partitioning is disabled. We fall back to
+    replication (``partition_mode=False``) when SP is off or the sequence is shorter
+    than the SP group.
+
+    The chunking is **contiguous** (not strided) so it matches the base policy's
+    Ulysses slice (:func:`verl.utils.ulysses.slice_input_tensor`) and therefore the
+    SP-local ``target_hidden`` / MoE tokens the MTP module runs on. This alignment is
+    what keeps the EP-sharded MoE expert gradients correct: a supervised token's loss
+    must land on the *same* rank that ran the expert-parallel MoE block for that token,
+    so each token's expert gradient is contributed exactly once across the SP group.
+    The last rank may own a shorter (or, for very short sequences, empty) chunk; the
+    empty-slice path in :func:`mtp_train_forward` keeps the SP collectives balanced.
     """
     if sp_size <= 1 or total_nnz < sp_size:
         return None, False
-    return (arange % sp_size) == sp_rank, True
+    parts = (total_nnz + sp_size - 1) // sp_size
+    return (arange // parts) == sp_rank, True
 
 
 def _shift_ids(input_ids: torch.Tensor, offset: int) -> torch.Tensor:
@@ -108,6 +134,34 @@ def _shift_ids(input_ids: torch.Tensor, offset: int) -> torch.Tensor:
     else:
         shifted[:] = input_ids[-1]
     return shifted
+
+
+def _sp_pad_slice(x: torch.Tensor, seq_dim: int, parts: int, sp_size: int, sp_rank: int, pad_value=0) -> torch.Tensor:
+    """Pad ``x`` along ``seq_dim`` to ``parts * sp_size`` then return this rank's chunk.
+
+    Matches the base policy's contiguous Ulysses slice (``ulysses_pad_and_slice_inputs``
+    / ``slice_input_tensor``) so the per-token quantities the MTP head needs
+    (next-token ids, positions) line up with the SP-local ``target_hidden`` the base
+    captured. ``pad_value`` only fills the trailing positions of the last rank, which
+    are never supervised (and are dropped by the attention all-to-all), so its value is
+    immaterial; ``0`` is a safe token id / position.
+    """
+    total = x.size(seq_dim)
+    full = parts * sp_size
+    if full > total:
+        shape = list(x.shape)
+        shape[seq_dim] = full - total
+        x = torch.cat([x, x.new_full(shape, pad_value)], dim=seq_dim)
+    return x.narrow(seq_dim, sp_rank * parts, parts).contiguous()
+
+
+def _sp_local_positions(position_ids, total_nnz: int, parts: int, sp_size: int, sp_rank: int, device):
+    """This rank's SP-local (m)RoPE positions (the true global positions of its slice)."""
+    if position_ids is None:
+        g = torch.arange(total_nnz, device=device)
+        return _sp_pad_slice(g, 0, parts, sp_size, sp_rank)
+    seq_dim = 0 if position_ids.dim() == 1 else position_ids.dim() - 1
+    return _sp_pad_slice(position_ids, seq_dim, parts, sp_size, sp_rank)
 
 
 def mtp_train_forward(
@@ -137,10 +191,12 @@ def mtp_train_forward(
 
     Args:
         mtp_module: the trainable :class:`Qwen3_5MTPModule`.
-        input_ids: ``(total_nnz,)`` packed token ids (full sequence).
-        target_hidden: ``(total_nnz, H)`` detached base post-final-norm hidden.
-        loss_mask: ``(total_nnz,)`` float mask, 1 on response tokens.
-        cu_seqlens: ``(bsz + 1,)`` packed sample boundaries.
+        input_ids: ``(total_nnz,)`` packed token ids (full / global sequence).
+        target_hidden: detached base post-final-norm hidden. Under Ulysses SP this is
+            this rank's **SP-local** slice ``(parts, H)`` (``parts = ceil(total_nnz /
+            sp_size)``); otherwise the full ``(total_nnz, H)``.
+        loss_mask: ``(total_nnz,)`` float mask, 1 on response tokens (global).
+        cu_seqlens: ``(bsz + 1,)`` packed sample boundaries (global).
         embed_fn / logits_fn: gradient-isolated base embedding / lm_head projections.
         position_ids: optional packed (m)RoPE positions used for the MTP attention.
         num_steps: number of speculative depths to unroll (== the rollout draft
@@ -151,15 +207,15 @@ def mtp_train_forward(
             DFlash draft losses (``draft_loss.py``). For ``kl`` / ``tv`` / ``e2e_tv``
             the teacher distribution for predicting absolute position ``p`` is read
             from ``target_final_hidden[p - 1]`` (the base hidden that produced it).
-        sp_group / sp_size / sp_rank: Ulysses sequence-parallel context. The base
-            hidden states are gathered to the full sequence (so the single MTP
-            layer's causal attention still sees the whole context), but the
-            expensive per-token loss (the vocab projection + CE/KL/TV) is
-            *partitioned* across the SP group: each rank supervises a strided
-            slice of the anchor positions, the global weight-sum is all-reduced,
-            and the loss is scaled by ``sp_size`` so FSDP's mean reduction over
-            the ``dp_shard x sp`` mesh recovers the single-rank full-batch
-            gradient (mirrors the DFlash draft head).
+        sp_group / sp_size / sp_rank: Ulysses sequence-parallel context. The module runs
+            on this rank's SP-local slice (``target_hidden`` and the sliced next-token
+            embeddings / positions); its Ulysses-aware attention reconstructs the full
+            sequence for the causal attention and the MoE block fires its EP all-to-all
+            on the local tokens. The per-token loss is computed only on this rank's
+            contiguous anchor chunk, the global weight-sum is all-reduced, and the loss
+            is scaled by ``sp_size`` so FSDP's mean over the ``dp_shard x sp`` mesh
+            recovers the single-rank full-batch gradient (dense and EP-sharded params
+            alike). ``sp_*`` is forwarded to ``mtp_module``.
 
     Returns:
         ``(loss, metrics)``; a zeroed loss + default metrics when no position is
@@ -172,12 +228,39 @@ def mtp_train_forward(
     arange = torch.arange(total_nnz, device=device)
     sample_end = _packed_sample_ends(cu_seqlens)
 
-    # Partition the supervised anchors across the SP group (strided so clustered
-    # response regions stay balanced). ``partition_mode`` is False when SP is off
-    # or the sequence is too short to split, in which case the loss is computed
-    # replicated and identical on every rank (FSDP mean is then a no-op).
+    # Partition the supervised anchors across the SP group into contiguous chunks (so
+    # they line up with the SP-local ``target_hidden`` slice the base captured).
+    # ``partition_mode`` is False when SP is off or the sequence is too short to split.
     own_mask, partition_mode = _partition_positions(total_nnz, sp_size, sp_rank, arange)
     do_sp = partition_mode and sp_group is not None
+
+    # --- Ulysses SP geometry ---------------------------------------------------
+    # Normal SP path: ``target_hidden`` (and next-token embeddings / positions) are this
+    # rank's contiguous SP-local slice ``(parts, H)``; the MTP module's Ulysses-aware
+    # attention reconstructs the full sequence internally, so the full ``(total_nnz, H)``
+    # student activations are never materialized. Loss bookkeeping (anchors / labels /
+    # masks) stays on the cheap global index space; only the H-dim activation
+    # ``mtp_hidden`` is local, reindexed via ``- local_offset``.
+    sp_local = do_sp
+    if sp_size > 1 and sp_group is not None and not partition_mode:
+        # Degenerate micro-batch shorter than the SP group: gather the local hidden back
+        # to the full sequence and fall back to the replicated (non-SP) path.
+        from verl.utils.ulysses import gather_outputs_and_unpad
+
+        parts0 = target_hidden.shape[0]
+        target_hidden = gather_outputs_and_unpad(
+            target_hidden, gather_dim=0, unpad_dim=0, padding_size=max(parts0 * sp_size - total_nnz, 0), group=sp_group
+        )
+    if sp_local:
+        parts = target_hidden.shape[0]
+        local_offset = sp_rank * parts
+        module_sp_size, module_sp_rank, module_sp_group = sp_size, sp_rank, sp_group
+        pos_local = _sp_local_positions(position_ids, total_nnz, parts, sp_size, sp_rank, device)
+    else:
+        parts = target_hidden.shape[0]
+        local_offset = 0
+        module_sp_size, module_sp_rank, module_sp_group = 1, 0, None
+        pos_local = position_ids
 
     is_e2e = loss_type == "e2e_tv"
     # Per-depth metric grids (no-grad); per-depth differentiable TV grid for e2e.
@@ -194,13 +277,24 @@ def mtp_train_forward(
     any_supervised = False
     for d in range(num_steps):
         next_ids = _shift_ids(input_ids, d + 1)
+        if sp_local:
+            # Next-token ids cross the SP slice boundary, but the full packed ids are
+            # cheap (int, no grad) and replicated on every rank, so slice the shifted
+            # ids to this rank's chunk and embed only the local slice.
+            next_ids = _sp_pad_slice(next_ids, 0, parts, sp_size, sp_rank)
         next_embedding = embed_fn(next_ids)
         mtp_hidden = mtp_module(
             next_embedding=next_embedding,
             target_hidden=prev_hidden,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
-            position_ids=position_ids,
+            position_ids=pos_local,
+            # SP context: under Ulysses the module runs on this rank's SP-local slice and
+            # its attention all-to-alls reconstruct the full sequence; the MoE block fires
+            # its expert-parallel all-to-all on the local tokens (matching the base policy).
+            sp_size=module_sp_size,
+            sp_rank=module_sp_rank,
+            sp_group=module_sp_group,
         )
 
         label_off = d + 2
@@ -219,7 +313,9 @@ def mtp_train_forward(
 
         if keep_idx.numel() > 0:
             any_supervised = True
-            kept_hidden = mtp_hidden.index_select(0, keep_idx)
+            # ``mtp_hidden`` is this rank's SP-local slice; map the global anchor indices
+            # into local row indices (``local_offset == 0`` when not SP-local).
+            kept_hidden = mtp_hidden.index_select(0, keep_idx - local_offset)
             kept_targets = target_ids_d.index_select(0, keep_idx)
             kept_label_indices = label_indices.index_select(0, keep_idx)
             loss_per_token, pred_correct, ce_per_token = _compute_token_loss(
