@@ -4,13 +4,13 @@ set -xeuo pipefail
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
-usp_size=${usp_size:-2}
-ep_size=${ep_size:-1}
+usp_size=${usp_size:-8}
+ep_size=${ep_size:-8}
 nnodes=${nnodes:-4}
 
 backend=fsdp2
 model_engine=veomni
-project_name=rl_spec_loss
+project_name=trial_debug
 exp_name=qwen3_5_35b_a3b_baseline
 export NCCL_DEBUG=WARN
 

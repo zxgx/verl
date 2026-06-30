@@ -11,8 +11,8 @@ nnodes=${nnodes:-4}
 
 backend=fsdp2
 model_engine=veomni
-project_name=rl_spec_loss
-exp_name=qwen3_5_35b_a3b_dflash_ce
+project_name=trial_debug
+exp_name=qwen3_5_35b_a3b_dflash
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================

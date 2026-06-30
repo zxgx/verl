@@ -9,7 +9,7 @@ nnodes=${nnodes:-1}
 node_rank=${RANK:-0}
 master_addr=${MASTER_ADDR:-localhost}
 master_port=${MASTER_PORT:-29500}
-usp_size=${usp_size:-2}
+usp_size=${usp_size:-8}
 ep_size=${ep_size:-8}
 
 project_name=${project_name:-trial_debug}
