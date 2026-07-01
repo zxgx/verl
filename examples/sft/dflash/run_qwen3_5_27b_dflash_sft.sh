@@ -30,7 +30,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # ---- paths (override via env; must be reachable from all nodes) ----
 MODEL_PATH=${MODEL_PATH:-/opt/tiger/models/Qwen3.5-27B}                 # frozen verifier (the data's source model)
 DFLASH_DRAFT_PATH=${DFLASH_DRAFT_PATH:-/opt/tiger/draft-cfg-qwen3.5-27b} # config-only dir (no weights -> from scratch)
-DATA_DIR=${DATA_DIR:-/mnt/hdfs/fangzhao}                                 # holds data-00000..00015-of-00016.parquet
+DATA_DIR=${DATA_DIR:-/opt/tiger/dflash-data}                            # LOCAL parquet dir; stage the 16 shards here first.
+                                                                        # Do NOT point at HDFS FUSE directly: 8 ranks doing seeky
+                                                                        # parquet reads over FUSE collapse to ~12 MB/s (hours to load).
+                                                                        # Stage: mkdir -p /opt/tiger/dflash-data && cp <hdfs>/data-000*-of-00016.parquet /opt/tiger/dflash-data/
 OUT_DIR=${OUT_DIR:-/opt/tiger/out}                                      # exported drafter -> $OUT_DIR/dflash-sft-27b-<loss>/global_step_*/dflash
 LOSS_TYPES=${LOSS_TYPES:-"ce kl tv"}                                     # which arms to train, in order
 
@@ -40,6 +43,11 @@ SP_SIZE=${SP_SIZE:-2}                    # ulysses sequence-parallel; DP = (NNOD
 MAX_LENGTH=${MAX_LENGTH:-16384}          # packed sequence cap (truncation=right)
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-256}
 DFLASH_LOSS_BACKEND=${DFLASH_LOSS_BACKEND:-chunked}  # chunked (validated) | triton (faster) | torch
+# Frozen 27B base fits resident on H100 (peak ~56/80 GB); keep params on-GPU instead
+# of CPU-offloading them -> avoids a per-microbatch CPU<->GPU shuffle that made steps
+# ~8x slower (206 s/step -> target ~26 s/step). Set True only if you hit OOM.
+PARAM_OFFLOAD=${PARAM_OFFLOAD:-False}
+OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-False}
 SAVE_FREQ=${SAVE_FREQ:--1}               # -1 = save only the final drafter; set e.g. 1000 for intermediate/resumable saves
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-null}   # null = 1 full epoch; set a small int for a quick check
 
@@ -47,7 +55,10 @@ TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-null}   # null = 1 full epoch; set 
 export NNODES=${NNODES:-${ARNOLD_WORKER_NUM:-1}}
 export NODE_RANK=${NODE_RANK:-${ARNOLD_ID:-${RANK:-0}}}
 export MASTER_ADDR=${MASTER_ADDR:-${ARNOLD_WORKER_0_HOST:-localhost}}
-export MASTER_PORT=${MASTER_PORT:-29500}
+# Prefer the ARNOLD-allocated worker-0 port: on this cluster the default 29500 (and
+# the whole 294xx/295xx range) is reserved in the pod netns -> torchrun EADDRINUSE.
+# ARNOLD_WORKER_0_PORT is guaranteed free and open across workers.
+export MASTER_PORT=${MASTER_PORT:-${ARNOLD_WORKER_0_PORT:-29500}}
 
 # ---- env fixes (this machine, local model) ----
 export HF_HUB_OFFLINE=1                                  # model is local; no HF lookups
@@ -79,6 +90,8 @@ for LT in ${LOSS_TYPES}; do
     MAX_LENGTH="${MAX_LENGTH}" \
     TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE}" \
     MICRO_BATCH_SIZE_PER_GPU=1 \
+    PARAM_OFFLOAD="${PARAM_OFFLOAD}" \
+    OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD}" \
     DFLASH_LOSS_BACKEND="${DFLASH_LOSS_BACKEND}" \
     DFLASH_LOSS_TYPE="${LT}" \
     EXPERIMENT_NAME="dflash_sft_27b_${LT}" \

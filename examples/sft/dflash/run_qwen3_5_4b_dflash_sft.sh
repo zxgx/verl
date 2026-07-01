@@ -63,6 +63,12 @@ ENABLE_THINKING=${ENABLE_THINKING:-True}   # render embedded <think> reasoning (
 
 SP_SIZE=${SP_SIZE:-1}               # ulysses sequence parallel
 EP_SIZE=${EP_SIZE:-1}               # expert parallel (veomni only; >1 for MoE)
+# CPU-offload of params / optimizer state (veomni). Defaults True (needed for large
+# MoE bases). For a dense frozen-base run that fits in GPU memory (e.g. 27B on H100)
+# set both False: keeping the frozen base resident avoids a per-microbatch CPU<->GPU
+# param shuffle that otherwise dominates step time (~8x slowdown observed on 27B).
+PARAM_OFFLOAD=${PARAM_OFFLOAD:-True}
+OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-True}
 MICRO_BATCH_SIZE_PER_GPU=${MICRO_BATCH_SIZE_PER_GPU:-2}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 BASE_LR=${BASE_LR:-1e-6}            # base is frozen; only sizes the (unused) base group
@@ -86,8 +92,8 @@ if [ "${ENGINE}" = "veomni" ]; then
     ENGINE_ARGS=(
         engine=veomni
         optim=veomni
-        engine.param_offload=True
-        engine.optimizer_offload=True
+        engine.param_offload=${PARAM_OFFLOAD}
+        engine.optimizer_offload=${OPTIMIZER_OFFLOAD}
         engine.enable_full_shard=True
         engine.ulysses_parallel_size="${SP_SIZE}"
         engine.expert_parallel_size="${EP_SIZE}"
