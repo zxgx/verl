@@ -151,13 +151,24 @@ def _ulysses_attention(q, k, v, cu_seqlens, max_seqlen, scaling, sp_size=1, sp_g
     exact; the ``sp_size`` loss scaling in :func:`online.mtp_train_forward` then makes
     FSDP's mean over the SP mesh recover the single-rank full-batch gradient (same as
     the base policy).
+
+    The round trip keys off the caller's **local slice length** (``local_nnz``): the
+    gathered sequence is ``local_nnz * sp_size`` and the inverse scatter returns exactly
+    ``local_nnz`` rows. This keeps the geometry aligned with the base policy's SP slice
+    even when the packed length was *bucketed* (padded to a coarser multiple than
+    ``sp_size`` to curb kernel recompilation), in which case ``local_nnz * sp_size``
+    exceeds the real ``cu_seqlens[-1]``. The extra pad tail is isolated as a trailing
+    varlen segment so it never attends to (or from) real tokens; its rows are masked out
+    of the loss downstream.
     """
     if sp_size <= 1 or sp_group is None:
         return _core_varlen_attention(q, k, v, cu_seqlens, max_seqlen, scaling)
 
     from verl.utils.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
 
-    total_nnz = int(cu_seqlens[-1].item())
+    local_nnz = q.shape[0]
+    padded_total = local_nnz * sp_size  # full gathered length (>= real total under bucketing)
+    real_total = int(cu_seqlens[-1].item())
     n_kv = k.shape[1]
     repeats = max(sp_size // n_kv, 1)
     if repeats > 1:
@@ -168,12 +179,18 @@ def _ulysses_attention(q, k, v, cu_seqlens, max_seqlen, scaling, sp_size=1, sp_g
             f"Ulysses SP requires the (possibly kv-repeated) head counts to be divisible by sp_size={sp_size}: "
             f"got n_heads={q.shape[1]}, n_kv={k.shape[1]}."
         )
-    # (local_nnz, H, hd) -> (total_nnz, H/sp, hd)
-    q = gather_seq_scatter_heads(q, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
-    k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
-    v = gather_seq_scatter_heads(v, seq_dim=0, head_dim=1, unpadded_dim_size=total_nnz, group=sp_group)
+    # Isolate the SP/bucket pad tail [real_total, padded_total) as its own causal
+    # segment so flash never mixes it with real tokens (mirrors the base model).
+    if padded_total > real_total:
+        cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([padded_total])])
+        max_seqlen = max(int(max_seqlen), padded_total - real_total)
+    # (local_nnz, H, hd) -> (padded_total, H/sp, hd). unpadded_dim_size=0 keeps the full
+    # gathered length (no trim), so the pad tail survives for the inverse scatter.
+    q = gather_seq_scatter_heads(q, seq_dim=0, head_dim=1, group=sp_group)
+    k = gather_seq_scatter_heads(k, seq_dim=0, head_dim=1, group=sp_group)
+    v = gather_seq_scatter_heads(v, seq_dim=0, head_dim=1, group=sp_group)
     attn = _core_varlen_attention(q.contiguous(), k.contiguous(), v.contiguous(), cu_seqlens, max_seqlen, scaling)
-    # (total_nnz, H/sp, hd) -> (local_nnz, H, hd)
+    # (padded_total, H/sp, hd) -> (local_nnz, H, hd)
     attn = gather_heads_scatter_seq(attn, head_dim=1, seq_dim=0, group=sp_group)
     return attn
 

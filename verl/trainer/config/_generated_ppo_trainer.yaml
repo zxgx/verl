@@ -39,6 +39,7 @@ actor_rollout_ref:
       seed: 42
       full_determinism: false
       ulysses_sequence_parallel_size: 1
+      seqlen_bucket_size: 1
       entropy_from_logits_with_chunking: false
       use_torch_compile: true
       entropy_checkpointing: false
@@ -212,6 +213,7 @@ actor_rollout_ref:
       seed: 42
       full_determinism: false
       ulysses_sequence_parallel_size: 1
+      seqlen_bucket_size: 1
       entropy_from_logits_with_chunking: false
       use_torch_compile: true
       entropy_checkpointing: false
@@ -543,6 +545,7 @@ critic:
     seed: 42
     full_determinism: false
     ulysses_sequence_parallel_size: 1
+    seqlen_bucket_size: 1
     entropy_from_logits_with_chunking: false
     use_torch_compile: true
     entropy_checkpointing: false

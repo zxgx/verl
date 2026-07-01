@@ -47,6 +47,7 @@ per-rank loss is scaled by ``sp_size`` inside ``mtp_train_forward`` so the mean 
 the full-batch gradient.
 """
 
+import math
 import os
 import socket
 
@@ -60,6 +61,7 @@ from verl.models.transformers.mtp.online import (
     _partition_positions,
     mtp_train_forward,
 )
+from verl.utils.ulysses import ulysses_pad
 
 HIDDEN = 32
 VOCAB = 128
@@ -91,16 +93,19 @@ class _StubMTP(nn.Module):
         return self.proj(torch.tanh(x))
 
 
-def _sp_local_slice(x, world_size, rank, dim=0):
+def _sp_local_slice(x, world_size, rank, dim=0, bucket=1):
     """This rank's contiguous SP slice of ``x`` (zero-padded to ``parts * world``).
 
     Mirrors the base policy's Ulysses slice (and ``online._sp_pad_slice``): the new
     contract feeds ``mtp_train_forward`` this rank's local ``target_hidden`` rather than
-    the full sequence.
+    the full sequence. ``bucket > 1`` rounds the padded length up to a multiple of
+    ``lcm(world_size, bucket)`` -- the same coarse-grained (bucketed) padding the engine
+    applies to curb kernel recompilation -- so ``parts`` exceeds ``ceil(total/world)``.
     """
     total = x.size(dim)
-    parts = (total + world_size - 1) // world_size
-    full = parts * world_size
+    align = math.lcm(world_size, bucket) if bucket and bucket > 1 else world_size
+    full = ((total + align - 1) // align) * align
+    parts = full // world_size
     if full > total:
         shape = list(x.shape)
         shape[dim] = full - total
@@ -203,6 +208,53 @@ def test_partition_positions_replicates_when_too_short():
     assert m is None and partition_mode is False
 
 
+@pytest.mark.parametrize("sp_size", [2, 3, 4])
+@pytest.mark.parametrize("bucket", [8, 16])
+def test_partition_positions_bucketed_uses_slice_length(sp_size, bucket):
+    """With bucketed padding the per-rank chunk (``parts``) is the padded slice length,
+    not ``ceil(total/sp)``. Anchor ownership must use that coarser ``parts`` so it stays
+    aligned with the base slice; the partition stays disjoint, complete and contiguous."""
+    total_nnz = 18
+    arange = torch.arange(total_nnz)
+    align = math.lcm(sp_size, bucket)
+    padded = ((total_nnz + align - 1) // align) * align
+    parts = padded // sp_size
+    assert parts > (total_nnz + sp_size - 1) // sp_size  # coarser than the tight pad
+
+    masks = []
+    for r in range(sp_size):
+        m, partition_mode = _partition_positions(total_nnz, sp_size, r, arange, parts=parts)
+        assert partition_mode
+        masks.append(m)
+    stacked = torch.stack(masks).long()
+    # exactly one rank owns each real position
+    assert torch.equal(stacked.sum(dim=0), torch.ones(total_nnz, dtype=torch.long))
+    for r, m in enumerate(masks):
+        owned = m.nonzero(as_tuple=True)[0]
+        if owned.numel():
+            assert owned.min().item() == r * parts
+            assert owned.max().item() < (r + 1) * parts
+            assert torch.equal(owned, torch.arange(owned.min(), owned.max() + 1))
+
+
+@pytest.mark.parametrize("sp_size", [1, 2, 4])
+@pytest.mark.parametrize("bucket", [1, 8, 64])
+def test_ulysses_pad_bucketing(sp_size, bucket):
+    """``ulysses_pad(pad_to_multiple=bucket)`` rounds the packed length up to a multiple
+    of ``lcm(sp_size, bucket)`` (so it's divisible by both sp and the bucket), and is a
+    no-op only when the length already lands on that multiple."""
+    total_seq_len = 130
+    ids = torch.arange(total_seq_len).view(1, total_seq_len)
+    padded, _, pad_size = ulysses_pad(ids, None, sp_size=sp_size, pad_to_multiple=bucket)
+    align = math.lcm(max(sp_size, 1), bucket) if bucket and bucket > 1 else max(sp_size, 1)
+    expected_len = ((total_seq_len + align - 1) // align) * align
+    assert padded.shape[-1] == expected_len
+    assert pad_size == expected_len - total_seq_len
+    assert padded.shape[-1] % align == 0
+    # original tokens are preserved; padding is appended
+    assert torch.equal(padded[0, :total_seq_len], ids[0])
+
+
 # --------------------------------------------------------------------------- #
 # 3. Ulysses-aware attention                                                   #
 #    (a) eager CPU core matches an independent SDPA reference (single process) #
@@ -238,7 +290,7 @@ def test_eager_varlen_core_matches_sdpa_cpu():
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
 
 
-def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_dim):
+def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_dim, bucket=1):
     import torch.distributed as dist
 
     import verl.models.transformers.mtp.mtp_model as mm
@@ -269,10 +321,12 @@ def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_
         out_full.sum().backward()
 
         # (b) SP-local Ulysses attention: feed this rank its contiguous q/k/v slice.
+        # bucket > 1 pads to a coarser multiple than world_size (parts > ceil(total/world)),
+        # exercising the bucketed round trip in _ulysses_attention.
         q0, k0, v0 = _qkv()
-        ql = _sp_local_slice(q0, world_size, rank).detach().requires_grad_(True)
-        kl = _sp_local_slice(k0, world_size, rank).detach().requires_grad_(True)
-        vl = _sp_local_slice(v0, world_size, rank).detach().requires_grad_(True)
+        ql = _sp_local_slice(q0, world_size, rank, bucket=bucket).detach().requires_grad_(True)
+        kl = _sp_local_slice(k0, world_size, rank, bucket=bucket).detach().requires_grad_(True)
+        vl = _sp_local_slice(v0, world_size, rank, bucket=bucket).detach().requires_grad_(True)
         out_sp = mm._ulysses_attention(
             ql, kl, vl, cu_seqlens, total_nnz, scaling, sp_size=world_size, sp_group=dist.group.WORLD
         )
@@ -280,7 +334,7 @@ def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_
         # every rank must call it together.
         out_sp.sum().backward()
 
-        parts = (total_nnz + world_size - 1) // world_size
+        parts = ql.shape[0]
         lo = rank * parts
         valid = max(0, min(parts, total_nnz - lo))  # non-pad local rows for this rank
         if valid == 0:
@@ -309,7 +363,8 @@ def _ulysses_attn_worker(rank, world_size, port, total_nnz, n_heads, n_kv, head_
         (2, 4, 2),  # GQA, n_kv >= sp
     ],
 )
-def test_ulysses_attention_equivalence_gpu(world_size, n_heads, n_kv):
+@pytest.mark.parametrize("bucket", [1, 8])
+def test_ulysses_attention_equivalence_gpu(world_size, n_heads, n_kv, bucket):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs >= {world_size} GPUs")
     total_nnz = 17  # not divisible by world -> exercises the SP pad / unpad path
@@ -319,7 +374,7 @@ def test_ulysses_attention_equivalence_gpu(world_size, n_heads, n_kv):
         port = s.getsockname()[1]
     torch.multiprocessing.spawn(
         _ulysses_attn_worker,
-        args=(world_size, port, total_nnz, n_heads, n_kv, head_dim),
+        args=(world_size, port, total_nnz, n_heads, n_kv, head_dim, bucket),
         nprocs=world_size,
         join=True,
     )
@@ -418,6 +473,72 @@ def test_sp_partition_gradient_equivalence_cpu(loss_type, num_steps):
     )
 
 
+def _sp_cpu_worker_bucketed(rank, world_size, port, loss_type, num_steps, bucket):
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        device = torch.device("cpu")
+        (mtp, embed_fn, logits_fn, lm_w, input_ids, loss_mask, cu_seqlens, target_hidden, tfh) = (
+            _build_stub_and_inputs(device)
+        )
+        common = dict(
+            mtp_module=mtp,
+            input_ids=input_ids,
+            target_hidden=target_hidden,
+            loss_mask=loss_mask,
+            cu_seqlens=cu_seqlens,
+            embed_fn=embed_fn,
+            logits_fn=logits_fn,
+            **_forward_kwargs(loss_type, num_steps, lm_w, tfh),
+        )
+
+        # single-rank full-batch reference.
+        mtp.zero_grad(set_to_none=True)
+        loss_full, metrics_full = mtp_train_forward(sp_size=1, sp_rank=0, sp_group=None, **common)
+        loss_full.backward()
+        grads_full = _collect_grads(mtp)
+
+        # Bucketed SP run: target_hidden is this rank's slice of a sequence padded to a
+        # coarser multiple than sp_size, so parts > ceil(total/sp). The fix makes anchor
+        # ownership derive parts from this slice length, keeping loss/gradient aligned.
+        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank, bucket=bucket))
+        mtp.zero_grad(set_to_none=True)
+        loss_p, metrics_p = mtp_train_forward(
+            sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **sp_common
+        )
+        loss_p.backward()
+        grads_p = _collect_grads(mtp)
+
+        for name in grads_full:
+            g = grads_p.get(name, torch.zeros_like(grads_full[name]))
+            dist.all_reduce(g, op=dist.ReduceOp.SUM)
+            g = g / world_size
+            torch.testing.assert_close(
+                g, grads_full[name], rtol=1e-4, atol=1e-5, msg=f"rank {rank}: grad mismatch for {name}"
+            )
+        for key, val in metrics_full.items():
+            assert abs(metrics_p[key] - val) < 1e-4, f"rank {rank}: metric {key} {metrics_p[key]} vs {val}"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("loss_type", ["ce", "tv", "e2e_tv"])
+@pytest.mark.parametrize("bucket", [8, 16])
+def test_sp_partition_gradient_equivalence_bucketed_cpu(loss_type, bucket):
+    """Bucketed padding (parts > ceil(total/sp)) still reproduces the single-rank
+    full-batch MTP gradient -- guards the ``_partition_positions`` slice-length fix."""
+    world_size = 3
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(
+        _sp_cpu_worker_bucketed, args=(world_size, port, loss_type, 3, bucket), nprocs=world_size, join=True
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 4. SP-partition gradient equivalence with the real module (multi-GPU)        #
 # --------------------------------------------------------------------------- #
@@ -433,7 +554,7 @@ def _real_text_config():
     )
 
 
-def _sp_gpu_worker(rank, world_size, port, num_steps):
+def _sp_gpu_worker(rank, world_size, port, num_steps, bucket=1):
     import torch.distributed as dist
 
     from verl.models.transformers.mtp.mtp_model import Qwen3_5MTPModule
@@ -476,8 +597,9 @@ def _sp_gpu_worker(rank, world_size, port, num_steps):
         grads_full = _collect_grads(mtp)
 
         # New contract: feed this rank its SP-local target_hidden slice (positions are
-        # the full sequence; mtp_train_forward slices them to the local chunk).
-        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank))
+        # the full sequence; mtp_train_forward slices them to the local chunk). bucket > 1
+        # exercises the coarser (bucketed) SP pad end-to-end through the real module.
+        sp_common = dict(common, target_hidden=_sp_local_slice(target_hidden, world_size, rank, bucket=bucket))
         mtp.zero_grad(set_to_none=True)
         loss_p, metrics_p = mtp_train_forward(
             sp_size=world_size, sp_rank=rank, sp_group=dist.group.WORLD, **sp_common
@@ -506,12 +628,15 @@ def _sp_gpu_worker(rank, world_size, port, num_steps):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="MTP SP gradient equivalence test requires >= 2 GPUs")
 @pytest.mark.parametrize("num_steps", [1, 3])
-def test_sp_partition_gradient_equivalence_gpu(num_steps):
+@pytest.mark.parametrize("bucket", [1, 8])
+def test_sp_partition_gradient_equivalence_gpu(num_steps, bucket):
     world_size = 2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
         port = s.getsockname()[1]
-    torch.multiprocessing.spawn(_sp_gpu_worker, args=(world_size, port, num_steps), nprocs=world_size, join=True)
+    torch.multiprocessing.spawn(
+        _sp_gpu_worker, args=(world_size, port, num_steps, bucket), nprocs=world_size, join=True
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -98,15 +98,25 @@ def _packed_sample_ends(cu_seqlens: torch.Tensor) -> torch.Tensor:
     return torch.repeat_interleave(cu_seqlens[1:], lens)
 
 
-def _partition_positions(total_nnz: int, sp_size: int, sp_rank: int, arange: torch.Tensor):
+def _partition_positions(
+    total_nnz: int, sp_size: int, sp_rank: int, arange: torch.Tensor, parts: Optional[int] = None
+):
     """Contiguous split of anchor positions across the SP group.
 
     Returns ``(own_mask, partition_mode)``. ``own_mask`` is a ``(total_nnz,)``
     boolean selecting this rank's anchors -- the contiguous chunk
-    ``[sp_rank * parts, (sp_rank + 1) * parts)`` where ``parts = ceil(total_nnz /
-    sp_size)``; it is ``None`` when partitioning is disabled. We fall back to
-    replication (``partition_mode=False``) when SP is off or the sequence is shorter
-    than the SP group.
+    ``[sp_rank * parts, (sp_rank + 1) * parts)``; it is ``None`` when partitioning
+    is disabled. We fall back to replication (``partition_mode=False``) when SP is
+    off or the sequence is shorter than the SP group.
+
+    ``parts`` is the per-rank chunk length. When ``None`` it defaults to
+    ``ceil(total_nnz / sp_size)`` (the tight ulysses pad). Callers pass the actual
+    SP-local slice length instead so the split stays aligned with the base policy's
+    Ulysses slice even when the packed length was bucketed (padded to a coarser
+    multiple than ``sp_size`` to curb kernel recompilation): the base pads to
+    ``padded_total`` and slices ``[sp_rank * parts, (sp_rank + 1) * parts)`` with
+    ``parts = padded_total / sp_size``, so anchor ownership must use the same
+    ``parts``.
 
     The chunking is **contiguous** (not strided) so it matches the base policy's
     Ulysses slice (:func:`verl.utils.ulysses.slice_input_tensor`) and therefore the
@@ -119,7 +129,8 @@ def _partition_positions(total_nnz: int, sp_size: int, sp_rank: int, arange: tor
     """
     if sp_size <= 1 or total_nnz < sp_size:
         return None, False
-    parts = (total_nnz + sp_size - 1) // sp_size
+    if parts is None:
+        parts = (total_nnz + sp_size - 1) // sp_size
     return (arange // parts) == sp_rank, True
 
 
@@ -240,7 +251,12 @@ def mtp_train_forward(
     # Partition the supervised anchors across the SP group into contiguous chunks (so
     # they line up with the SP-local ``target_hidden`` slice the base captured).
     # ``partition_mode`` is False when SP is off or the sequence is too short to split.
-    own_mask, partition_mode = _partition_positions(total_nnz, sp_size, sp_rank, arange)
+    # Use the captured slice length as the chunk size (not ceil(total_nnz/sp)) so anchor
+    # ownership stays aligned with the base slice even when the packed length was
+    # bucketed to a coarser multiple than ``sp_size``.
+    own_mask, partition_mode = _partition_positions(
+        total_nnz, sp_size, sp_rank, arange, parts=target_hidden.shape[0]
+    )
     do_sp = partition_mode and sp_group is not None
 
     # --- Ulysses SP geometry ---------------------------------------------------

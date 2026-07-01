@@ -111,6 +111,14 @@ class EngineConfig(BaseConfig):
     # TODO (this may conflict with the one in model config)
     use_remove_padding: bool = True
 
+    # Sequence-length bucketing for the remove-padding / Ulysses path. The packed
+    # micro-batch length is padded up to a multiple of this value (in addition to
+    # the ulysses ``sp_size`` alignment) so shape-specialized / autotuned kernels
+    # (e.g. FLA ``causal_conv1d`` whose autotune key includes ``cdiv(tokens, 1024)``)
+    # see a small, repeating set of shapes instead of recompiling every step under
+    # dynamic batching. ``<= 1`` disables bucketing (pad to ``sp_size`` only).
+    seqlen_bucket_size: int = 1
+
     seed: int = 42
 
     full_determinism: bool = False

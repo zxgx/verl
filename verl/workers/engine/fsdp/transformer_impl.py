@@ -966,6 +966,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
             # pad and slice the inputs if sp > 1
             if self.use_ulysses_sp:
+                # Bucket the packed length to a coarse multiple so shape-specialized /
+                # autotuned kernels don't recompile every micro-batch under dynamic
+                # batching. All of input_ids / rolled / temperature must use the SAME
+                # multiple so their SP slices stay length-aligned.
+                seqlen_bucket = getattr(self.engine_config, "seqlen_bucket_size", 1)
+                pad_to_multiple = seqlen_bucket if seqlen_bucket and seqlen_bucket > 1 else 1
                 is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
                 if is_vlm_model:
                     # vlm model's inputs will be sliced after embedding
@@ -973,6 +979,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         input_ids_rmpad,
                         position_ids_rmpad=position_ids_rmpad,
                         sp_size=self.ulysses_sequence_parallel_size,
+                        pad_to_multiple=pad_to_multiple,
                     )
                 else:
                     input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
@@ -980,15 +987,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         position_ids_rmpad=position_ids_rmpad,
                         sp_size=self.ulysses_sequence_parallel_size,
                         skip_position_ids_rmpad=getattr(self, "_veomni_handles_position_ids", False),
+                        pad_to_multiple=pad_to_multiple,
                     )
                 input_ids_rmpad_rolled, _, _ = ulysses_pad_and_slice_inputs(
                     input_ids_rmpad_rolled,
                     position_ids_rmpad=None,
                     sp_size=self.ulysses_sequence_parallel_size,
+                    pad_to_multiple=pad_to_multiple,
                 )
 
                 temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
-                    temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
+                    temperature_rmpad,
+                    position_ids_rmpad=None,
+                    sp_size=self.ulysses_sequence_parallel_size,
+                    pad_value=1,
+                    pad_to_multiple=pad_to_multiple,
                 )
 
                 output_args["pad_size"] = pad_size

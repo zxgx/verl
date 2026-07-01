@@ -17,6 +17,7 @@ DeepSpeed Ulysses Paper: https://arxiv.org/abs/2309.14509
 Inspired from: https://github.com/deepspeedai/DeepSpeed/blob/master/deepspeed/sequence/layer.py
 """
 
+import math
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -280,15 +281,32 @@ def gather_outputs_and_unpad(
 
 
 def ulysses_pad(
-    input_ids_rmpad: torch.Tensor, position_ids_rmpad: Optional[torch.Tensor] = None, sp_size: int = 1, pad_value=0
+    input_ids_rmpad: torch.Tensor,
+    position_ids_rmpad: Optional[torch.Tensor] = None,
+    sp_size: int = 1,
+    pad_value=0,
+    pad_to_multiple: int = 1,
 ):
+    """Pad the packed sequence so its length is divisible by ``sp_size``.
+
+    ``pad_to_multiple`` (> 1) additionally rounds the padded length up to a
+    multiple of ``lcm(sp_size, pad_to_multiple)`` so the per-rank slice length is
+    a stable, coarse-grained value. This keeps shape-specialized / autotuned
+    kernels (notably FLA ``causal_conv1d``, whose autotune key includes
+    ``cdiv(tokens_per_rank, 1024)``) from recompiling on every micro-batch under
+    dynamic batching. ``pad_to_multiple <= 1`` preserves the legacy behavior of
+    padding to ``sp_size`` only.
+    """
     if position_ids_rmpad is not None:
         assert position_ids_rmpad.size(-2) == 1
         assert input_ids_rmpad.size(-1) == position_ids_rmpad.size(-1)
-    if sp_size <= 1:
+    align = max(sp_size, 1)
+    if pad_to_multiple and pad_to_multiple > 1:
+        align = math.lcm(align, int(pad_to_multiple))
+    if align <= 1:
         return input_ids_rmpad, position_ids_rmpad, 0
     _, total_seq_len = input_ids_rmpad.shape
-    pad_size = (sp_size - total_seq_len % sp_size) % sp_size
+    pad_size = (align - total_seq_len % align) % align
     if pad_size > 0:
         input_ids_rmpad = torch.nn.functional.pad(input_ids_rmpad, (0, pad_size), value=pad_value)
         if position_ids_rmpad is not None:
@@ -305,6 +323,7 @@ def ulysses_pad_and_slice_inputs(
     sp_size: int = 1,
     skip_position_ids_rmpad: bool = False,
     pad_value=0,
+    pad_to_multiple: int = 1,
 ):
     """
     Pad and slice input_ids to be divisible by sp_size
@@ -319,6 +338,9 @@ def ulysses_pad_and_slice_inputs(
         position_ids_rmpad: shape of [bsz, seqlen], where bsz must be 1
         sp_size (int): ulysses sequence parallelism size
         skip_position_ids_rmpad: whether to skip position_ids_rmpad for VeOmniEngine
+        pad_to_multiple (int): round the padded length up to a multiple of
+            ``lcm(sp_size, pad_to_multiple)`` (see :func:`ulysses_pad`); ``<= 1``
+            pads to ``sp_size`` only.
 
     Returns:
         torch.Tensor: padded and sliced input_ids
@@ -326,7 +348,7 @@ def ulysses_pad_and_slice_inputs(
         int: pad size
     """
     input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
-        input_ids_rmpad, position_ids_rmpad, sp_size, pad_value=pad_value
+        input_ids_rmpad, position_ids_rmpad, sp_size, pad_value=pad_value, pad_to_multiple=pad_to_multiple
     )
     input_ids_rmpad = slice_input_tensor(input_ids_rmpad, dim=1, padding=False)
     if position_ids_rmpad is not None and not skip_position_ids_rmpad:

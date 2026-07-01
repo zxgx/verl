@@ -9,21 +9,26 @@ nnodes=${nnodes:-1}
 node_rank=${RANK:-0}
 master_addr=${MASTER_ADDR:-localhost}
 master_port=${MASTER_PORT:-29500}
-usp_size=${usp_size:-8}
+usp_size=${usp_size:-4}
 ep_size=${ep_size:-8}
+
+seqlen_bucket_size=${seqlen_bucket_size:-4096}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # ===================================== Profiler =====================================
 # Enable with: profile=1 bash run_...sh
 #   torch.profiler chrome traces (in-process, no launcher wrapper).
 # Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
-profile=${profile:-0}
-profile_start=${profile_start:-5}
-profile_end=${profile_end:-6}
+# Profile past warmup so the (finite, bucketed) set of kernel shapes has already
+# autotuned/compiled -- this captures steady-state step time, not one-off compile cost.
+profile=${profile:-1}
+profile_start=${profile_start:-20}
+profile_end=${profile_end:-22}
 profile_contents=${profile_contents:-[cuda,cpu,stack]}
 profile_ranks=${profile_ranks:-[0]}
 PROFILER=()
@@ -57,9 +62,9 @@ train_files="${train_files%,}]"
 
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
-max_length=${max_length:-65536}
-max_token_len_per_gpu=${max_token_len_per_gpu:-8192}
-train_batch_size=${train_batch_size:-256}
+max_length=${max_length:-32768}
+max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
+train_batch_size=${train_batch_size:-16}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
@@ -124,6 +129,7 @@ ENGINE=(
     engine.enable_full_shard=True
     engine.ulysses_parallel_size=$usp_size
     engine.expert_parallel_size=$ep_size
+    engine.seqlen_bucket_size=$seqlen_bucket_size
     engine.attn_implementation=flash_attention_2
     engine.moe_implementation=fused_triton
     engine.rms_norm_implementation=liger_kernel
@@ -168,4 +174,4 @@ torchrun \
     "${ENGINE[@]}" \
     "${TRAINER[@]}" \
     "${PROFILER[@]}" \
-    "$@" 2>&1 | tee logs/qwen3_5-35b-a3b-mtp-warmup-${start_time}.log
+    "$@" 2>&1 | tee logs/qwen3_5-35b-a3b-mtp-sft-${start_time}.log
