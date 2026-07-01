@@ -181,7 +181,7 @@ def _ulysses_attention(q, k, v, cu_seqlens, max_seqlen, scaling, sp_size=1, sp_g
 class Qwen3_5MTPAttention(nn.Module):
     """Gated causal self-attention matching ``Qwen3_5Attention`` (packed / varlen)."""
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, rms_norm_cls=Qwen3_5RMSNorm) -> None:
         super().__init__()
         self.config = config
         self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
@@ -196,8 +196,10 @@ class Qwen3_5MTPAttention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
         self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=bias)
-        self.q_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = Qwen3_5RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        # ``rms_norm_cls`` is the base policy's RMSNorm (OpSlot-guarded) when the
+        # engine set ``rms_norm_implementation`` so the head is accelerated too.
+        self.q_norm = rms_norm_cls(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = rms_norm_cls(self.head_dim, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_group=None):
         # ``hidden_states`` is this rank's SP-local slice ``(local_nnz, H)``; rotary is
@@ -237,12 +239,12 @@ class Qwen3_5MTPAttention(nn.Module):
 class Qwen3_5MTPLayer(nn.Module):
     """One MTP decoder layer (matches ``Qwen3_5DecoderLayer`` full-attention)."""
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, rms_norm_cls=Qwen3_5RMSNorm) -> None:
         super().__init__()
-        self.self_attn = Qwen3_5MTPAttention(config)
+        self.self_attn = Qwen3_5MTPAttention(config, rms_norm_cls=rms_norm_cls)
         self.mlp = Qwen3_5MLP(config, config.intermediate_size)
-        self.input_layernorm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states, position_embeddings, cu_seqlens, max_seqlen, sp_size=1, sp_rank=0, sp_group=None):
         del sp_rank  # dense MLP is per-token; only the attention needs the SP context.
@@ -266,16 +268,23 @@ class Qwen3_5MTPModule(nn.Module):
     shared base ``lm_head`` to predict the token two positions ahead.
     """
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, base_norm_cls=None) -> None:
         super().__init__()
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1) or 1
+        # Source RMSNorm from the base policy's (OpSlot-guarded) class when it is a
+        # verified drop-in, so ``rms_norm_implementation=liger_kernel`` accelerates
+        # the dense MTP head exactly like the target model; else use stock HF.
+        rms_norm_cls = base_norm_cls if base_norm_cls is not None else Qwen3_5RMSNorm
+        self._rms_norm_cls = rms_norm_cls
         self.fc = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
-        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.layers = nn.ModuleList([Qwen3_5MTPLayer(config) for _ in range(self.num_mtp_layers)])
-        self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
+        self.layers = nn.ModuleList(
+            [Qwen3_5MTPLayer(config, rms_norm_cls=rms_norm_cls) for _ in range(self.num_mtp_layers)]
+        )
+        self.norm = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3_5TextRotaryEmbedding(config=config)
 
     def init_weights(self) -> None:
@@ -293,7 +302,7 @@ class Qwen3_5MTPModule(nn.Module):
                 module.weight.data.normal_(mean=0.0, std=std)
                 if module.bias is not None:
                     module.bias.data.zero_()
-            elif isinstance(module, Qwen3_5RMSNorm):
+            elif isinstance(module, self._rms_norm_cls):
                 module.weight.data.fill_(1.0)
 
     def _build_position_embeddings(self, hidden_states, position_ids, total_nnz):
@@ -363,8 +372,35 @@ class Qwen3_5MTPModule(nn.Module):
 # math matches the trained weights.
 
 
-def _import_moe_primitives():
-    """Import the Qwen3.5-MoE norm / rotary primitives (lazy; GPU-only deps)."""
+def _import_moe_primitives(moe_block_cls=None):
+    """Import the Qwen3.5-MoE norm / rotary primitives (lazy; GPU-only deps).
+
+    Prefer the VeOmni *generated* modeling module that the base's ``moe_block_cls``
+    is defined in: its ``Qwen3_5MoeRMSNorm.forward`` carries the ``veomni_rms_norm``
+    OpSlot guard, so the MTP head's RMSNorm is dispatched to the fused Liger kernel by
+    the *same* ``rms_norm_implementation`` binding that patches the target model (the
+    slot is a module global already bound by ``_bind_veomni_ops`` at model build). Fall
+    back to the stock HF primitives when the generated module can't be resolved (e.g.
+    unit-test stubs, non-VeOmni engines).
+
+    Rotary is deliberately the HF impl for Qwen3.5 (partial rotary + interleaved mRoPE);
+    VeOmni does NOT Liger-patch rotary for this family (it would apply RoPE to the full
+    head_dim and produce NaNs), so the generated ``apply_rotary_pos_emb`` is an
+    unmodified copy of HF's -- the MTP head already matches the target either way.
+    """
+    if moe_block_cls is not None:
+        try:
+            import importlib
+
+            gen = importlib.import_module(moe_block_cls.__module__)
+            rms = getattr(gen, "Qwen3_5MoeRMSNorm", None)
+            rotary = getattr(gen, "Qwen3_5MoeTextRotaryEmbedding", None)
+            apply_fn = getattr(gen, "apply_rotary_pos_emb", None)
+            if rms is not None and rotary is not None and apply_fn is not None:
+                return rms, rotary, apply_fn
+        except Exception:
+            pass
+
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
         Qwen3_5MoeRMSNorm,
         Qwen3_5MoeTextRotaryEmbedding,
@@ -479,7 +515,7 @@ class Qwen3_5MoeMTPModule(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1) or 1
-        rms_norm_cls, rotary_cls, apply_rotary_fn = _import_moe_primitives()
+        rms_norm_cls, rotary_cls, apply_rotary_fn = _import_moe_primitives(moe_block_cls)
         self._apply_rotary = apply_rotary_fn
         self.fc = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
         self.pre_fc_norm_embedding = rms_norm_cls(config.hidden_size, eps=config.rms_norm_eps)
@@ -491,14 +527,113 @@ class Qwen3_5MoeMTPModule(nn.Module):
         self.rotary_emb = rotary_cls(config=config)
         self._rms_norm_cls = rms_norm_cls
 
+        # --- Router load-balancing (aux) loss, consistent with HF/veomni Qwen3.5-MoE ---
+        # HF/veomni add ``router_aux_loss_coef * load_balancing_loss_func(router_logits)``
+        # inside ``Qwen3_5MoeForCausalLM.forward`` when ``output_router_logits`` is set.
+        # The MoE MTP head runs its own decoder layers (never HF's ForCausalLM), so we
+        # replicate that path here: a forward hook captures each layer's router logits and
+        # ``compute_router_aux_loss`` returns the same aux loss for the training loop to add.
+        self.num_experts = int(getattr(config, "num_experts", 0) or 0)
+        self.num_experts_per_tok = int(getattr(config, "num_experts_per_tok", 1) or 1)
+        self.router_aux_loss_coef = float(getattr(config, "router_aux_loss_coef", 0.0) or 0.0)
+        self.output_router_logits = bool(getattr(config, "output_router_logits", False))
+        self._router_aux_enabled = (
+            self.output_router_logits and self.router_aux_loss_coef > 0.0 and self.num_experts > 0
+        )
+        self._collect_router_logits = False
+        self._router_logits: list[torch.Tensor] = []
+        for layer in self.layers:
+            gate = getattr(getattr(layer, "mlp", None), "gate", None)
+            if gate is not None:
+                gate.register_forward_hook(self._router_logits_hook)
+
+        # Resolve the *same* load-balancing dispatch the base model uses, so the MTP
+        # drafter flips eager<->triton via the identical ``load_balancing_loss_implementation``
+        # binding. ``moe_block_cls`` is the base's VeOmni sparse block, so its module holds
+        # the OpSlot ``veomni_load_balancing_loss`` (bound by ``_bind_veomni_ops``) and the
+        # eager PyTorch ``load_balancing_loss_func`` fallback (see the base
+        # ``Qwen3_5MoeForCausalLM.forward`` dispatch). Cache the slot object (not its bound
+        # kernel) so ``use_non_eager_impl`` reflects the live binding at call time.
+        self._lb_slot = None
+        self._lb_eager_func = None
+        if self._router_aux_enabled:
+            try:
+                import importlib
+
+                gen_mod = importlib.import_module(moe_block_cls.__module__)
+                self._lb_slot = getattr(gen_mod, "veomni_load_balancing_loss", None)
+                self._lb_eager_func = getattr(gen_mod, "load_balancing_loss_func", None)
+            except Exception:
+                self._lb_slot = None
+                self._lb_eager_func = None
+
+    def _router_logits_hook(self, module, args, output) -> None:
+        """Capture per-layer router logits for the load-balancing aux loss.
+
+        Mirrors HF's ``OutputRecorder(Qwen3_5MoeTopKRouter, index=0)``: the router
+        returns ``(router_logits, router_scores, router_indices)`` and index 0 is the
+        routing matrix that ``load_balancing_loss_func`` consumes (the same
+        double-softmax convention HF/veomni use).
+        """
+        if not self._collect_router_logits:
+            return
+        logits = output[0] if isinstance(output, (tuple, list)) else output
+        self._router_logits.append(logits)
+
+    def collect_router_logits(self, enable: bool = True) -> None:
+        """Enable/disable router-logit capture for the current forward(s)."""
+        self._collect_router_logits = bool(enable)
+
+    def reset_router_logits(self) -> None:
+        """Drop any captured router logits (call before an unroll)."""
+        self._router_logits = []
+
+    def _load_balancing_loss(self, gate_logits: tuple[torch.Tensor, ...]):
+        """Dispatch the load-balancing loss exactly like the base model.
+
+        Mirrors ``Qwen3_5MoeForCausalLM.forward``'s guard:
+        ``if veomni_load_balancing_loss.use_non_eager_impl: <fused triton> else: <eager
+        pytorch>``. Both the OpSlot and the eager fallback are the base model's own
+        objects, so ``load_balancing_loss_implementation=triton`` flips the MTP drafter
+        and the target through the identical binding. Falls back to VeOmni's / HF's
+        ``load_balancing_loss_func`` only if the base module could not be resolved.
+        """
+        slot = self._lb_slot
+        if slot is not None and slot.use_non_eager_impl:
+            return slot(gate_logits, self.num_experts, self.num_experts_per_tok)
+        if self._lb_eager_func is not None:
+            return self._lb_eager_func(gate_logits, self.num_experts, self.num_experts_per_tok)
+        try:
+            from veomni.ops.kernels.load_balancing_loss import load_balancing_loss_func
+        except Exception:
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import load_balancing_loss_func
+        return load_balancing_loss_func(gate_logits, self.num_experts, self.num_experts_per_tok)
+
+    def compute_router_aux_loss(self):
+        """Load-balancing aux loss over the captured router logits (or ``None``).
+
+        Consistent with HF/veomni Qwen3.5-MoE: gated on ``output_router_logits`` and
+        scaled by ``router_aux_loss_coef``. The kernel (fused Triton vs eager PyTorch) is
+        selected by the same ``load_balancing_loss_implementation`` option that drives the
+        base model (see :meth:`_load_balancing_loss`). Returns a scalar tensor on the
+        router graph so the caller can add it to the drafter loss.
+        """
+        if not self._router_aux_enabled or not self._router_logits:
+            return None
+        aux = self._load_balancing_loss(tuple(self._router_logits))
+        if not torch.is_tensor(aux):
+            return None
+        return self.router_aux_loss_coef * aux
+
     def init_weights(self) -> None:
         """Randomly (re)initialize the MoE MTP head for training from scratch.
 
         Linear / fused-expert weights ~ ``normal_(0, initializer_range)``;
         RMSNorm weights follow the Qwen3.5-MoE ``(1 + weight)`` convention so
         they are zero-initialized (effective gain 1). The router gate is
-        zero-initialized (uniform routing at init, matching HF's
-        ``Qwen3_5MoeTopKRouter``).
+        ``normal_(0, initializer_range)`` to match HF/veomni Qwen3.5-MoE
+        ``_init_weights`` (the ``torch.zeros`` in ``Qwen3_5MoeTopKRouter.__init__``
+        is only a placeholder that ``post_init`` overwrites with ``normal_``).
         """
         std = getattr(self.config, "initializer_range", 0.02)
         for module in self.modules():
@@ -515,8 +650,12 @@ class Qwen3_5MoeMTPModule(nn.Module):
             if leaf in ("gate_up_proj", "down_proj"):
                 p.data.normal_(mean=0.0, std=std)
             elif name.endswith("gate.weight") and p.dim() == 2:
-                # router gate (num_experts, hidden); HF init is zeros.
-                p.data.zero_()
+                # Router gate (num_experts, hidden). Match HF/veomni Qwen3.5-MoE
+                # ``_init_weights``, which sets the gate to ``normal_(0, initializer_range)``.
+                # A zero gate makes softmax uniform, so top-k deterministically selects
+                # experts ``0..k-1`` for every token, collapsing all routed tokens onto
+                # expert-parallel rank 0 (the memory imbalance / OOM on EP-rank-0).
+                p.data.normal_(mean=0.0, std=std)
 
     def _build_position_embeddings(self, hidden_states, position_ids, total_nnz):
         """Compute (cos, sin) for the packed sequence; mRoPE expects (3, 1, T)."""

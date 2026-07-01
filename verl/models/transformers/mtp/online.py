@@ -228,6 +228,15 @@ def mtp_train_forward(
     arange = torch.arange(total_nnz, device=device)
     sample_end = _packed_sample_ends(cu_seqlens)
 
+    # Router load-balancing aux loss (HF/veomni-consistent): capture the MoE MTP head's
+    # per-layer router logits across all unrolled depths so we can add
+    # ``router_aux_loss_coef * load_balancing_loss_func(...)`` to the drafter loss. Only
+    # the MoE MTP head exposes these hooks (the dense head has no router / no-op here).
+    _mtp_router_aux = getattr(mtp_module, "_router_aux_enabled", False)
+    if _mtp_router_aux:
+        mtp_module.reset_router_logits()
+        mtp_module.collect_router_logits(True)
+
     # Partition the supervised anchors across the SP group into contiguous chunks (so
     # they line up with the SP-local ``target_hidden`` slice the base captured).
     # ``partition_mode`` is False when SP is off or the sequence is too short to split.
@@ -351,10 +360,22 @@ def mtp_train_forward(
         # Chain: the next depth consumes this depth's (post-norm) hidden output.
         prev_hidden = mtp_hidden
 
+    # Finalize the router load-balancing aux loss captured across the unrolled depths
+    # (kept on-graph so its gradient reaches the MTP router gate).
+    router_aux = None
+    if _mtp_router_aux:
+        router_aux = mtp_module.compute_router_aux_loss()
+        mtp_module.collect_router_logits(False)
+        mtp_module.reset_router_logits()
+
     # Non-SP (or replicated) empty micro-batch: safe to early-out with no collective.
     if not any_supervised and not do_sp:
         zero = prev_hidden.sum() * 0.0
-        return zero, {"mtp/loss": 0.0, "mtp/ce": 0.0, "mtp/accuracy": 0.0, "mtp/acceptance_length": 1.0}
+        metrics = {"mtp/loss": 0.0, "mtp/ce": 0.0, "mtp/accuracy": 0.0, "mtp/acceptance_length": 1.0}
+        if router_aux is not None:
+            zero = zero + router_aux
+            metrics["mtp/router_aux_loss"] = float(router_aux.detach())
+        return zero, metrics
 
     if is_e2e:
         numerator, weight_sum = _aggregate_e2e_tv(tv_cols, valid_grid)
@@ -376,6 +397,9 @@ def mtp_train_forward(
         loss = numerator / (weight_sum + 1e-6)
 
     metrics = _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group if do_sp else None)
+    if router_aux is not None:
+        loss = loss + router_aux
+        metrics["mtp/router_aux_loss"] = float(router_aux.detach())
     return loss, metrics
 
 

@@ -2,7 +2,7 @@
 set -xeuo pipefail
 
 # ---- user-adjustable ----
-data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking}
+data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking-v2}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 
 nnodes=${nnodes:-1}
@@ -16,6 +16,26 @@ project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
+
+# ===================================== Profiler =====================================
+# Enable with: profile=1 bash run_...sh
+#   torch.profiler chrome traces (in-process, no launcher wrapper).
+# Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
+profile=${profile:-0}
+profile_start=${profile_start:-5}
+profile_end=${profile_end:-6}
+profile_contents=${profile_contents:-[cuda,cpu,stack]}
+profile_ranks=${profile_ranks:-[0]}
+PROFILER=()
+if [ "$profile" = "1" ]; then
+    PROFILER=(
+        trainer.profile_interval=[$profile_start,$profile_end]
+        profiler.enable=True
+        profiler.ranks=$profile_ranks
+        profiler.tool=torch
+        profiler.tool_config.torch.contents=$profile_contents
+    )
+fi
 
 # ===================================== MTP =====================================
 mtp_lr=${mtp_lr:-3.5e-5}
@@ -93,6 +113,7 @@ MODEL=(
     model.trust_remote_code=True
     model.use_remove_padding=True
     model.enable_gradient_checkpointing=False
+    +model.override_config.text_config.output_router_logits=True
 )
 
 ENGINE=(
@@ -146,4 +167,5 @@ torchrun \
     "${MTP_CONFIG[@]}" \
     "${ENGINE[@]}" \
     "${TRAINER[@]}" \
+    "${PROFILER[@]}" \
     "$@" 2>&1 | tee logs/qwen3_5-35b-a3b-mtp-warmup-${start_time}.log

@@ -146,6 +146,7 @@ def build_mtp_module(
     base_model_path: str,
     dtype: torch.dtype = torch.float32,
     moe_block_cls=None,
+    base_norm_cls=None,
 ) -> tuple[nn.Module, bool]:
     """Construct (and warm-start) the trainable MTP module.
 
@@ -161,6 +162,10 @@ def build_mtp_module(
             for MoE bases; ignored for dense bases. Injecting the *exact* class
             the base policy uses keeps the MTP experts on the same fused MoE
             kernel + EP path.
+        base_norm_cls: the base policy's RMSNorm class (VeOmni OpSlot-guarded) for
+            the *dense* head, so ``rms_norm_implementation`` accelerates the MTP
+            norms like the target. Ignored for MoE bases (the MoE head sources its
+            norms from ``moe_block_cls``'s generated module). ``None`` -> stock HF.
 
     Returns:
         ``(module, warm_started)``. ``warm_started`` is ``False`` only when
@@ -192,7 +197,7 @@ def build_mtp_module(
             )
         module = Qwen3_5MoeMTPModule(text_config, moe_block_cls).to(dtype)
     else:
-        module = Qwen3_5MTPModule(text_config).to(dtype)
+        module = Qwen3_5MTPModule(text_config, base_norm_cls=base_norm_cls).to(dtype)
 
     # Train-from-scratch: skip warm-start and randomly (re)initialize the head
     # (HF-style normal init), ignoring the target checkpoint's native mtp.* block.

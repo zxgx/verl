@@ -68,6 +68,69 @@ def _find_moe_sparse_block_cls(model: nn.Module):
     return None
 
 
+def _find_base_rms_norm_cls(model: nn.Module):
+    """Return the base policy's text RMSNorm class, preferring a VeOmni-generated
+    one (whose ``forward`` carries the ``veomni_rms_norm`` OpSlot guard).
+
+    Gated (``*RMSNormGated``) and vision (``*Vision*``) norms are skipped so we
+    match the norm used by the base's text decoder layers. Returns ``None`` when
+    no RMSNorm module is found.
+    """
+    fallback = None
+    for module in model.modules():
+        cls = type(module)
+        name = cls.__name__
+        if not name.endswith("RMSNorm") or "Gated" in name or "Vision" in name:
+            continue
+        if "veomni" in getattr(cls, "__module__", ""):
+            return cls
+        fallback = fallback or cls
+    return fallback
+
+
+def _same_rms_norm_convention(cls, ref_cls) -> bool:
+    """Whether ``cls`` shares ``ref_cls``'s RMSNorm weight convention.
+
+    Distinguished by the default weight init (``ones`` -> ``weight * x``; ``zeros``
+    -> ``(1 + weight) * x``). This deliberately avoids invoking ``forward``: when
+    the OpSlot is already bound to a CUDA-only Liger kernel, calling it on a CPU
+    probe tensor would raise and be misread as "incompatible".
+    """
+    try:
+        return bool(torch.equal(cls(8).weight.detach().cpu(), ref_cls(8).weight.detach().cpu()))
+    except Exception:
+        return False
+
+
+def _resolve_dense_rms_norm_cls(model: nn.Module, ref_cls):
+    """Pick the RMSNorm class the dense MTP head should build its norms with.
+
+    VeOmni's *generated* modeling module replaces ``RMSNorm.forward`` with an
+    ``OpSlot`` guard bound to the fused Liger kernel when the engine sets
+    ``rms_norm_implementation=liger_kernel``. A head that instantiates the *stock*
+    ``transformers`` RMSNorm would silently stay eager, so we reuse the base
+    policy's (guarded) class -- but only when it is a verified drop-in for
+    ``ref_cls``. The convention guard also naturally rejects cross-family mixes
+    (e.g. a Qwen3 base norm into a Qwen3.5 head) that would corrupt warm-started
+    weights; in that case ``ref_cls`` (stock HF) is returned unchanged.
+    """
+    base_cls = _find_base_rms_norm_cls(model)
+    if base_cls is None or base_cls is ref_cls:
+        return ref_cls
+    if not _same_rms_norm_convention(base_cls, ref_cls):
+        logger.info(
+            "Dense MTP RMSNorm kept as %s: base policy norm %s has a different weight convention.",
+            ref_cls.__name__,
+            base_cls.__name__,
+        )
+        return ref_cls
+    logger.info(
+        "Dense MTP RMSNorm sourced from base policy class %s (OpSlot-guarded; follows rms_norm_implementation).",
+        base_cls.__name__,
+    )
+    return base_cls
+
+
 def _make_mtp_final_hook(model: nn.Module):
     def hook(module, args, output):
         if not getattr(model, "_mtp_active", False):
@@ -363,6 +426,7 @@ def apply_mtp_monkey_patch(
 ) -> nn.Module:
     """Attach + wire the trainable Qwen3.5 MTP head onto ``model`` in place."""
     moe_block_cls = None
+    base_norm_cls = None
     if is_moe_base(get_text_config(hf_config)):
         moe_block_cls = _find_moe_sparse_block_cls(model)
         if moe_block_cls is None:
@@ -371,8 +435,19 @@ def apply_mtp_monkey_patch(
                 "base model. The MoE MTP head must reuse the policy's sparse block for the fused "
                 "expert-parallel kernel."
             )
+    else:
+        # Dense head: reuse the base policy's (OpSlot-guarded) RMSNorm so
+        # rms_norm_implementation=liger_kernel accelerates the MTP norms too.
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
+
+        base_norm_cls = _resolve_dense_rms_norm_cls(model, Qwen3_5RMSNorm)
     module, warm_started = build_mtp_module(
-        mtp_config, hf_config, base_model_path, dtype=param_dtype, moe_block_cls=moe_block_cls
+        mtp_config,
+        hf_config,
+        base_model_path,
+        dtype=param_dtype,
+        moe_block_cls=moe_block_cls,
+        base_norm_cls=base_norm_cls,
     )
     if require_warmstart and not warm_started:
         raise ValueError(
