@@ -9,8 +9,10 @@
 # loss arm via run_qwen3_5_4b_dflash_sft.sh (model-agnostic; the name says 4b but
 # MODEL_PATH overrides it).
 #
-# Defaults target 4 nodes x 8xH100 (SP=2 -> DP=16): ~0.8 day/arm, ~2.5 days for
-# all three. On 1 node it just runs slower (SP=2 -> DP=4, ~3 days/arm).
+# Defaults target 4 nodes x 8xH100 (SP=2 -> DP=16, offload off): ~0.8 day/epoch/arm
+# (~26 s/step x 2693 steps). Default TOTAL_EPOCHS=6 -> ~4.8 days/arm, ~14 days for
+# all three arms; set TOTAL_EPOCHS=1 for a single-pass run. On 1 node it just runs
+# slower (SP=2 -> DP=4).
 #
 # IMPORTANT (multi-node): MODEL_PATH, DFLASH_DRAFT_PATH and DATA_DIR must be
 # reachable from EVERY node -- either on shared storage (HDFS) or staged at the
@@ -49,7 +51,8 @@ DFLASH_LOSS_BACKEND=${DFLASH_LOSS_BACKEND:-chunked}  # chunked (validated) | tri
 PARAM_OFFLOAD=${PARAM_OFFLOAD:-False}
 OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-False}
 SAVE_FREQ=${SAVE_FREQ:--1}               # -1 = save only the final drafter; set e.g. 1000 for intermediate/resumable saves
-TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-null}   # null = 1 full epoch; set a small int for a quick check
+TOTAL_EPOCHS=${TOTAL_EPOCHS:-6}          # passes over the dataset per arm (2693 steps/epoch); each arm trains from scratch
+TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-null}   # null = TOTAL_EPOCHS full epochs; set a small int for a quick check (caps steps)
 
 # ---- multi-node rendezvous (cluster-provided; single-node defaults) ----
 export NNODES=${NNODES:-${ARNOLD_WORKER_NUM:-1}}
@@ -97,7 +100,7 @@ for LT in ${LOSS_TYPES}; do
     EXPERIMENT_NAME="dflash_sft_27b_${LT}" \
         bash "${HERE}/run_qwen3_5_4b_dflash_sft.sh" "${NPROC}" "${OUT_DIR}/dflash-sft-27b-${LT}" \
             trainer.logger='["console"]' \
-            trainer.total_epochs=1 \
+            trainer.total_epochs="${TOTAL_EPOCHS}" \
             trainer.total_training_steps="${TOTAL_TRAINING_STEPS}" \
             trainer.save_freq="${SAVE_FREQ}"
 
