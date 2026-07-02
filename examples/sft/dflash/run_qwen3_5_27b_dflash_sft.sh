@@ -36,7 +36,11 @@ DATA_DIR=${DATA_DIR:-/opt/tiger/dflash-data}                            # LOCAL 
                                                                         # Do NOT point at HDFS FUSE directly: 8 ranks doing seeky
                                                                         # parquet reads over FUSE collapse to ~12 MB/s (hours to load).
                                                                         # Stage: mkdir -p /opt/tiger/dflash-data && cp <hdfs>/data-000*-of-00016.parquet /opt/tiger/dflash-data/
-OUT_DIR=${OUT_DIR:-/opt/tiger/out}                                      # exported drafter -> $OUT_DIR/dflash-sft-27b-<loss>/global_step_*/dflash
+OUT_DIR=${OUT_DIR:-/opt/tiger/out}                                      # MUST be a writable, PERSISTENT mount (writable HDFS FUSE).
+                                                                        # Node-local disk (/opt/tiger, ...) is WIPED when the Arnold trial
+                                                                        # stops -> drafters lost. Checkpoints + the drafter export both land
+                                                                        # under here: $OUT_DIR/dflash-sft-27b-<loss>/global_step_*/{,dflash/}.
+                                                                        # The guard below refuses node-local / read-only OUT_DIR.
 LOSS_TYPES=${LOSS_TYPES:-"ce kl tv"}                                     # which arms to train, in order
 
 # ---- scale / hyperparameters (num_anchors etc. left at code defaults: NOT tuned) ----
@@ -62,6 +66,27 @@ export MASTER_ADDR=${MASTER_ADDR:-${ARNOLD_WORKER_0_HOST:-localhost}}
 # the whole 294xx/295xx range) is reserved in the pod netns -> torchrun EADDRINUSE.
 # ARNOLD_WORKER_0_PORT is guaranteed free and open across workers.
 export MASTER_PORT=${MASTER_PORT:-${ARNOLD_WORKER_0_PORT:-29500}}
+
+# ---- persistence guard: checkpoints + the dflash drafter export land under OUT_DIR ----
+# Arnold wipes node-local disk when the trial stops, so a local OUT_DIR means the
+# trained drafters vanish at teardown. Fail fast instead of training for days and
+# losing them. OUT_DIR must be a writable, persistent mount (a RW HDFS FUSE mount).
+case "${OUT_DIR}" in
+    /opt/tiger/*|/opt/tiger|/tmp/*|/home/*|/root/*|./*|checkpoints|checkpoints/*)
+        if [ "${ALLOW_LOCAL_OUT:-0}" != "1" ]; then
+            echo "FATAL: OUT_DIR='${OUT_DIR}' is node-local and will be WIPED when the trial stops." >&2
+            echo "       Point it at a writable persistent HDFS mount, e.g.:" >&2
+            echo "         OUT_DIR=/mnt/hdfs/<writable-mount>/dflash-sft-out bash $0" >&2
+            echo "       (or set ALLOW_LOCAL_OUT=1 for a deliberately throwaway local run)." >&2
+            exit 1
+        fi
+        echo "WARNING: OUT_DIR='${OUT_DIR}' is node-local (ALLOW_LOCAL_OUT=1) -- outputs are throwaway." >&2 ;;
+esac
+if ! mkdir -p "${OUT_DIR}" 2>/dev/null || ! touch "${OUT_DIR}/.write_test.$$" 2>/dev/null; then
+    echo "FATAL: OUT_DIR='${OUT_DIR}' is not writable (read-only mount?). Attach it read-write." >&2
+    exit 1
+fi
+rm -f "${OUT_DIR}/.write_test.$$"
 
 # ---- env fixes (this machine, local model) ----
 export HF_HUB_OFFLINE=1                                  # model is local; no HF lookups
