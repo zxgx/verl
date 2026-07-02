@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 
 import torch
 from transformers import Qwen3Config
@@ -154,10 +155,20 @@ def export_dflash_checkpoint(
     os.makedirs(save_dir, exist_ok=True)
     model = DFlashDraftModel(config)
     model.load_flat_state_dict({k: v.to(torch.float32) for k, v in flat_state.items()})
-    model.save_pretrained(save_dir, safe_serialization=True)
-    # Copy the self-contained model definition so auto_map / trust_remote_code works.
-    src = os.path.join(os.path.dirname(__file__), "dflash_model.py")
-    shutil.copyfile(src, os.path.join(save_dir, _DFLASH_MODEL_FILENAME))
+    # safetensors' save_file mmaps/ftruncates the output file, which some network
+    # FUSE mounts (notably the HDFS FUSE used for a writable OUT_DIR) do not
+    # implement -> it fails with ENOSYS ("Function not implemented", os error 38)
+    # and leaves a 0-byte model.safetensors. torch.save (the FSDP shards) and
+    # shutil.copyfile go through plain read/write and work on the same mount, so
+    # serialize to local disk first and then stream-copy every produced file to
+    # save_dir with shutil.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        model.save_pretrained(tmp_dir, safe_serialization=True)
+        # Copy the self-contained model definition so auto_map / trust_remote_code works.
+        src = os.path.join(os.path.dirname(__file__), "dflash_model.py")
+        shutil.copyfile(src, os.path.join(tmp_dir, _DFLASH_MODEL_FILENAME))
+        for name in sorted(os.listdir(tmp_dir)):
+            shutil.copyfile(os.path.join(tmp_dir, name), os.path.join(save_dir, name))
     logger.info("Exported DFlash checkpoint to %s", save_dir)
 
 
