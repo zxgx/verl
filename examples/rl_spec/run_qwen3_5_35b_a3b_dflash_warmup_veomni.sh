@@ -5,6 +5,7 @@ set -xeuo pipefail
 data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking-v2}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B-DFlash}
+dflash_draft_config_path=${dflash_draft_config_path:-$dflash_draft_path/config.json}
 
 nnodes=${nnodes:-1}
 node_rank=${RANK:-0}
@@ -48,6 +49,7 @@ fi
 dflash_block_size=${dflash_block_size:-16}
 dflash_num_anchors=${dflash_num_anchors:-512}
 dflash_lr=${dflash_lr:-6e-4}
+dflash_weight_decay=${dflash_weight_decay:-0.01}
 dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
@@ -64,7 +66,7 @@ train_files="${train_files%,}]"
 
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
-max_length=${max_length:-32768}
+max_length=${max_length:-65536}
 max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
 train_batch_size=${train_batch_size:-16}
 train_max_samples=${train_max_samples:--1}
@@ -82,9 +84,11 @@ DFLASH_CONFIG=(
     model.dflash.enable_train=True
     model.dflash.enable_rollout=False
     model.dflash.freeze_base=True
+    model.dflash.draft_config_path=$dflash_draft_config_path
     model.dflash.block_size=$dflash_block_size
     model.dflash.num_anchors=$dflash_num_anchors
     model.dflash.lr=$dflash_lr
+    model.dflash.weight_decay=$dflash_weight_decay
     model.dflash.loss_type=$dflash_loss_type
     model.dflash.kl_direction=$dflash_kl_direction
     model.dflash.loss_backend=$dflash_loss_backend
@@ -140,6 +144,7 @@ ENGINE=(
     engine.load_balancing_loss_implementation=triton
     engine.mixed_precision=True
     optim.lr=$dflash_lr
+    optim.weight_decay=$dflash_weight_decay
     optim.lr_warmup_steps_ratio=$lr_warmup_steps_ratio
     optim.lr_scheduler_type=cosine
     optim.clip_grad=1.0

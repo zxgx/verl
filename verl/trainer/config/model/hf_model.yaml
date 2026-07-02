@@ -153,6 +153,12 @@ dflash:
   lr: 6e-4
   weight_decay: 0.0
 
+  # Drafter-only SFT warm-up: freeze the base verifier so only the draft is
+  # trained. The base forward still runs (the draft consumes its detached hidden
+  # states), but its parameters receive no updates. Leave False for RL
+  # co-training where the base also updates.
+  freeze_base: False
+
   # Draft-supervision objective: "ce" (hard-label cross-entropy, default), "kl",
   # "tv" (distill the base model's next-token distribution into the draft) or
   # "e2e_tv" (end-to-end multi-step TV loss, Bebop arXiv:2606.12370 Eq. 13).

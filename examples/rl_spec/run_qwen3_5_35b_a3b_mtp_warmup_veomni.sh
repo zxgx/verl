@@ -63,7 +63,7 @@ train_files="${train_files%,}]"
 
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
-max_length=${max_length:-32768}
+max_length=${max_length:-65536}
 max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
 train_batch_size=${train_batch_size:-16}
 train_max_samples=${train_max_samples:--1}

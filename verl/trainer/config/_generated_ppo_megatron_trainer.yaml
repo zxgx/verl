@@ -463,6 +463,7 @@ actor_rollout_ref:
       max_grad_norm: 1.0
       lr: 0.0006
       weight_decay: 0.0
+      freeze_base: false
       loss_type: ce
       kl_direction: forward
       loss_temperature: 1.0
@@ -729,6 +730,7 @@ critic:
       max_grad_norm: 1.0
       lr: 0.0006
       weight_decay: 0.0
+      freeze_base: false
       loss_type: ce
       kl_direction: forward
       loss_temperature: 1.0
