@@ -108,6 +108,13 @@ class ConversationSFTDataset(Dataset):
         self.enable_thinking_key = config.get("enable_thinking_key", "enable_thinking")
         self.enable_thinking_default = _coerce_enable_thinking_default(config.get("enable_thinking_default", None))
         self.apply_chat_template_kwargs = dict(config.get("apply_chat_template_kwargs", {}) or {})
+        # Drop truncated / reasoning-only assistant turns: rollouts that hit the
+        # generation max-length while still inside (or right at the end of) the
+        # ``<think>`` block carry no real answer after ``</think>``. Training the
+        # drafter on them teaches truncated distributions, so they are filtered out
+        # at load. Set ``data.drop_truncated=False`` to keep them.
+        self.drop_truncated = bool(config.get("drop_truncated", True))
+        self.think_close_tag = config.get("think_close_tag", "</think>")
         self.max_samples = max_samples
 
         if not isinstance(parquet_files, list | ListConfig):
@@ -136,11 +143,55 @@ class ConversationSFTDataset(Dataset):
         frames = [pd.read_parquet(f) for f in self.parquet_files]
         df = pd.concat(frames, ignore_index=True)
         total = len(df)
-        if self.max_samples is not None and self.max_samples > 0 and self.max_samples < total:
+        # Drop truncated / reasoning-only rows BEFORE the max_samples cut, so
+        # max_samples counts usable (answer-bearing) rows.
+        if self.drop_truncated:
+            keep = df[self.messages_key].map(self._row_has_answer)
+            n_drop = int((~keep).sum())
+            if n_drop:
+                df = df[keep].reset_index(drop=True)
+                logger.warning(
+                    "ConversationSFTDataset: dropped %d/%d (%.1f%%) truncated/reasoning-only rows "
+                    "with no answer after %r.",
+                    n_drop,
+                    total,
+                    100.0 * n_drop / max(total, 1),
+                    self.think_close_tag,
+                )
+        if self.max_samples is not None and self.max_samples > 0 and self.max_samples < len(df):
+            logger.info("ConversationSFTDataset: using %d of %d samples.", self.max_samples, len(df))
             df = df.iloc[: self.max_samples].reset_index(drop=True)
-            logger.info("ConversationSFTDataset: using %d of %d samples.", self.max_samples, total)
         self.dataframe = df
         print(f"ConversationSFTDataset len: {len(self.dataframe)}")
+
+    def _row_has_answer(self, raw_messages) -> bool:
+        """True if the row's last supervised assistant turn emits a real answer.
+
+        A turn is answer-bearing when, after its reasoning block, there is some
+        non-empty content: text after the final ``</think>`` close tag (the normal
+        case), or plain content with no think block at all. A turn that opened
+        ``<think>`` but never closed it, or closed it with nothing after, is a
+        max-length-truncated reasoning-only rollout and the row is dropped.
+        """
+        messages = convert_nested_value_to_list_recursive(raw_messages)
+        supervised = [
+            m
+            for m in messages
+            if isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and int(m.get(self.message_loss_mask_key, 1)) == 1
+        ]
+        if not supervised:
+            return False
+        content = supervised[-1].get("content") or ""
+        close = self.think_close_tag
+        if close in content:
+            return content.rsplit(close, 1)[-1].strip() != ""
+        # No close tag: an opened-but-unclosed think block is truncated reasoning;
+        # otherwise treat plain non-empty content as a valid answer.
+        if "<think>" in content:
+            return False
+        return content.strip() != ""
 
     def __len__(self):
         return len(self.dataframe)

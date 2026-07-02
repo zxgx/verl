@@ -137,6 +137,12 @@ class DFlashConfig(BaseConfig):
     lr: float = 6e-4
     weight_decay: float = 0.0
 
+    # Drafter SFT: freeze the base verifier so only the draft is trained. The base
+    # forward still runs (the draft consumes its detached hidden states), but its
+    # parameters receive no updates. Used for the offline "SFT the drafter from
+    # scratch" stage; leave False for RL co-training where the base also updates.
+    freeze_base: bool = False
+
     # Optional explicit overrides; otherwise read from the draft config.json.
     mask_token_id: Optional[int] = None
     target_layer_ids: Optional[list[int]] = None

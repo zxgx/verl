@@ -16,6 +16,7 @@ seqlen_bucket_size=${seqlen_bucket_size:-4096}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
+# default_local_dir=/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
@@ -26,7 +27,7 @@ export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:Tr
 # Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
 # Profile past warmup so the (finite, bucketed) set of kernel shapes has already
 # autotuned/compiled -- this captures steady-state step time, not one-off compile cost.
-profile=${profile:-1}
+profile=${profile:-0}
 profile_start=${profile_start:-20}
 profile_end=${profile_end:-22}
 profile_contents=${profile_contents:-[cuda,cpu,stack]}

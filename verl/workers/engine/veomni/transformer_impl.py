@@ -454,14 +454,28 @@ class VeOmniEngine(FSDPEngine):
         the draft is only built so its weights can be streamed to the rollout
         drafter.
         """
+        freeze_base = getattr(self.dflash_config, "freeze_base", False)
         apply_dflash_monkey_patch(
             module,
             self.dflash_config,
             device=get_device_id(),
             param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
             shard_fn=self._dflash_shard_fn,
-            require_warmstart=not train,
+            # Require a warm-started draft unless this is from-scratch drafter SFT
+            # (freeze_base). Frozen rollout (train=False) AND RL co-training
+            # (train=True, freeze_base=False) both want a real draft checkpoint and
+            # should fail loudly on a missing/mistyped draft_model_path rather than
+            # silently random-initializing.
+            require_warmstart=not (train and freeze_base),
         )
+        if train and freeze_base:
+            # Drafter SFT: freeze the base verifier so only the draft trains. The base
+            # forward still runs (the draft reads its detached hidden states). The
+            # optimizer was already built over the then-trainable base, so freezing now
+            # just leaves those params with no gradient and the optimizer skips them.
+            for name, param in module.named_parameters():
+                if "dflash_draft" not in name:
+                    param.requires_grad_(False)
         if train:
             dflash_groups = list(module.dflash_optimizer_param_groups())
             if getattr(optimizer, "_is_multi_optimizer", False):
@@ -1358,10 +1372,18 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         cu_seqlens = input_ids_nested.offsets()
         input_ids_flat = input_ids_nested.values()  # (total_nnz,)
 
+        # RL micro-batches carry a padded `response_mask`; SFT micro-batches carry a
+        # packed per-token `loss_mask` (1 on the supervised/assistant tokens) that is
+        # already the per-token target mask the draft wants, so it's used verbatim.
         response_mask = micro_batch.get("response_mask", None)
-        if response_mask is None:
-            raise RuntimeError("DFlash requires 'response_mask' in the training micro-batch.")
-        loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+        if response_mask is not None:
+            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+        else:
+            loss_mask = micro_batch.get("loss_mask", None)
+            if loss_mask is None:
+                raise RuntimeError("DFlash training requires 'response_mask' or 'loss_mask' in the micro-batch.")
+            loss_mask_values = loss_mask.values() if hasattr(loss_mask, "values") else loss_mask.reshape(-1)
+            loss_mask_flat = loss_mask_values.reshape(-1).float()
 
         # Full (pre-SP-slice) packed RoPE positions from the base input. mRoPE packs
         # them as (rope_dim, total_nnz); the draft uses standard 1D RoPE, so take the

@@ -255,10 +255,15 @@ def _run_dflash_branch(model: nn.Module, output):
     # Always hand the loss a head-owned (detached) lm_head clone so EVERY loss
     # type -- CE included -- runs through the configurable memory-efficient
     # backend (``loss_backend`` = chunked / triton / torch) instead of the dense
-    # ``logits_fn`` (M, V) fallback. ``clone()`` for the same FSDP2 reshard-free
-    # reason as ``logits_fn``: the chunked / triton kernels save this weight for
-    # their backward recompute, after the base unit may have resharded.
-    # KL / TV / e2e_tv additionally need the base final hidden (teacher) signal.
+    # ``logits_fn`` (M, V) fallback. For CE this is numerically identical to
+    # ``F.cross_entropy`` (see tests/models/test_draft_loss.py); it only trades a
+    # logit recompute in the backward for not storing the full ``(M, V)`` slab,
+    # which otherwise OOMs at long sequences / many anchors. ``clone()`` for the
+    # same FSDP2 reshard-free reason as ``logits_fn``: the chunked / triton kernels
+    # save this weight for their backward recompute, after the base unit may have
+    # resharded.
+    # KL / TV / e2e_tv additionally need the base final pre-logit hidden (the
+    # teacher next-token distribution); CE does not.
     loss_type = getattr(cfg, "loss_type", "ce")
     lm_head_weight = _full_detach(lm_weight).clone()
     target_final_hidden = None
