@@ -52,6 +52,7 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 
 from .builder import build_draft_transformer, export_dflash_checkpoint
+from .kernel_patch import apply_drafter_kernel_patches
 from .online import dflash_train_forward
 
 logger = logging.getLogger(__file__)
@@ -406,6 +407,8 @@ def apply_dflash_monkey_patch(
     shard_fn: Optional[Callable[[nn.Module], nn.Module]] = None,
     broadcast: bool = True,
     require_warmstart: bool = False,
+    rms_norm_implementation: str = "eager",
+    swiglu_mlp_implementation: str = "eager",
 ) -> nn.Module:
     """Attach + wire a DFlash draft trainer onto ``model`` in place.
 
@@ -422,6 +425,11 @@ def apply_dflash_monkey_patch(
         require_warmstart: fail if ``draft_model_path`` did not yield real
             weights. Used by frozen mode (``enable_train=False``), where a
             randomly-initialized draft would silently give ~0 acceptance.
+        rms_norm_implementation: fused-kernel backend for the drafter's
+            ``Qwen3RMSNorm`` modules (synced with ``engine.rms_norm_implementation``).
+            ``"eager"`` keeps the stock HF implementation.
+        swiglu_mlp_implementation: fused-kernel backend for the drafter's
+            ``Qwen3MLP`` modules (synced with ``engine.swiglu_mlp_implementation``).
     """
     # Locate base decoder layers BEFORE attaching the draft (so the search does
     # not pick up the draft's own decoder layers).
@@ -436,6 +444,15 @@ def apply_dflash_monkey_patch(
             "draft yields ~0 acceptance and no rollout speedup. Point draft_model_path at a directory "
             "containing the trained draft weights, or set dflash.enable_train=True to train from scratch."
         )
+    # Swap in veomni's fused Liger kernels (RMSNorm / SwiGLU) on the drafter's
+    # stock Qwen3 submodules. This mirrors the base model's kernel selection and
+    # only replaces forward methods, so the exported checkpoint format is intact.
+    apply_drafter_kernel_patches(
+        transformer,
+        rms_norm_implementation=rms_norm_implementation,
+        swiglu_mlp_implementation=swiglu_mlp_implementation,
+    )
+
     if device is not None:
         transformer = transformer.to(device)
 

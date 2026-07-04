@@ -467,6 +467,11 @@ class VeOmniEngine(FSDPEngine):
             # should fail loudly on a missing/mistyped draft_model_path rather than
             # silently random-initializing.
             require_warmstart=not (train and freeze_base),
+            # Sync the drafter's fused-kernel selection with the base model so the
+            # hand-written Qwen3 drafter benefits from the same Liger RMSNorm /
+            # SwiGLU kernels (the drafter is not covered by veomni's codegen patch).
+            rms_norm_implementation=self.engine_config.rms_norm_implementation,
+            swiglu_mlp_implementation=self.engine_config.swiglu_mlp_implementation,
         )
         if train and freeze_base:
             # Drafter SFT: freeze the base verifier so only the draft trains. The base

@@ -19,20 +19,26 @@ seqlen_bucket_size=${seqlen_bucket_size:-4096}
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_dflash_warmup}
 # default_local_dir=/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}
+default_local_dir=checkpoints/${project_name}/${exp_name}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # ===================================== Profiler =====================================
 # Enable with: profile=1 bash run_...sh
-#   torch.profiler chrome traces (in-process, no launcher wrapper).
-# Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
-# Profile past warmup so the (finite, bucketed) set of kernel shapes has already
-# autotuned/compiled -- this captures steady-state step time, not one-off compile cost.
-profile=${profile:-0}
-profile_start=${profile_start:-20}
-profile_end=${profile_end:-22}
-profile_contents=${profile_contents:-[cuda,cpu,stack]}
+#   torch CUDA memory snapshots (torch.cuda._record_memory_history) for locating the
+#   memory bottleneck: peak allocations, fragmentation, and per-callsite attribution.
+# The snapshot is dumped at profile_end and captures the allocation history recorded
+# since process start (up to trace_alloc_max_entries events); only profile_ranks are
+# captured. Profile past warmup so the (finite, bucketed) set of kernel shapes has
+# already autotuned/compiled -- this captures steady-state memory, not one-off
+# compile scratch. Load the resulting .pickle at https://docs.pytorch.org/memory_viz
+profile=${profile:-1}
+profile_start=${profile_start:-5}
+profile_end=${profile_end:-6}
+profile_save_path=${profile_save_path:-outputs/profile/${exp_name}}
+trace_alloc_max_entries=${trace_alloc_max_entries:-200000}
+stack_depth=${stack_depth:-32}
 profile_ranks=${profile_ranks:-[0]}
 PROFILER=()
 if [ "$profile" = "1" ]; then
@@ -40,8 +46,10 @@ if [ "$profile" = "1" ]; then
         trainer.profile_interval=[$profile_start,$profile_end]
         profiler.enable=True
         profiler.ranks=$profile_ranks
-        profiler.tool=torch
-        profiler.tool_config.torch.contents=$profile_contents
+        profiler.tool=torch_memory
+        profiler.save_path=$profile_save_path
+        profiler.tool_config.torch_memory.trace_alloc_max_entries=$trace_alloc_max_entries
+        profiler.tool_config.torch_memory.stack_depth=$stack_depth
     )
 fi
 
@@ -68,7 +76,7 @@ messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
 max_length=${max_length:-65536}
 max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
-train_batch_size=${train_batch_size:-16}
+train_batch_size=${train_batch_size:-32}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
@@ -152,6 +160,7 @@ ENGINE=(
 
 TRAINER=(
     trainer.logger='["console","wandb"]'
+    trainer.default_local_dir=$default_local_dir
     trainer.project_name=$project_name
     trainer.experiment_name=$exp_name
     trainer.n_gpus_per_node=8
