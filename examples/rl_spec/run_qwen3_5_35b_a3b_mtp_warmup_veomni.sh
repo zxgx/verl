@@ -6,17 +6,16 @@ data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-da
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 
 nnodes=${nnodes:-1}
-node_rank=${RANK:-0}
-master_addr=${MASTER_ADDR:-localhost}
+node_rank=$ARNOLD_ID #${RANK:-0}
+master_addr=${ARNOLD_WORKER_0_HOST:-localhost}
 master_port=${MASTER_PORT:-29500}
-usp_size=${usp_size:-4}
+usp_size=${usp_size:-8}
 ep_size=${ep_size:-8}
 
 seqlen_bucket_size=${seqlen_bucket_size:-4096}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
-# default_local_dir=/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
@@ -45,10 +44,11 @@ fi
 
 # ===================================== MTP =====================================
 mtp_lr=${mtp_lr:-3.5e-5}
-mtp_weight_decay=${mtp_weight_decay:-0.0}
+mtp_weight_decay=${mtp_weight_decay:-0.01}
 mtp_loss_coef=${mtp_loss_coef:-1.0}
 mtp_loss_type=${mtp_loss_type:-e2e_tv}
 mtp_kl_direction=${mtp_kl_direction:-forward}
+mtp_e2e_tv_reduce_granularity=${mtp_e2e_tv_reduce_granularity:-token}
 mtp_loss_backend=${mtp_loss_backend:-triton}
 mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-5}
 mtp_loss_decay_gamma=${mtp_loss_decay_gamma:-}
@@ -64,14 +64,14 @@ train_files="${train_files%,}]"
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
 max_length=${max_length:-65536}
-max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
-train_batch_size=${train_batch_size:-16}
+micro_batch_size_per_gpu=${micro_batch_size_per_gpu:-8}
+train_batch_size=${train_batch_size:-256}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
 lr_warmup_steps_ratio=${lr_warmup_steps_ratio:-0.03}
 total_epochs=${total_epochs:-6}
-total_training_steps=${total_training_steps:-null}
+total_training_steps=${total_training_steps:-10}
 save_freq=${save_freq:-1000}
 test_freq=${test_freq:--1}
 
@@ -90,6 +90,7 @@ MTP_CONFIG=(
     model.mtp.method=mtp
     model.mtp.num_speculative_tokens=$mtp_num_speculative_tokens
     model.mtp.init_from_scratch=$mtp_from_scratch
+    model.mtp.e2e_tv_reduce_granularity=$mtp_e2e_tv_reduce_granularity
 )
 if [ -n "$mtp_loss_decay_gamma" ]; then
     MTP_CONFIG+=(model.mtp.loss_decay_gamma=$mtp_loss_decay_gamma)
@@ -102,9 +103,9 @@ DATA=(
     data.train_batch_size=$train_batch_size
     data.train_max_samples=$train_max_samples
     data.pad_mode=no_padding
-    data.use_dynamic_bsz=True
+    data.use_dynamic_bsz=False
     data.max_length=$max_length
-    data.max_token_len_per_gpu=$max_token_len_per_gpu
+    data.micro_batch_size_per_gpu=$micro_batch_size_per_gpu
     data.truncation=right
     data.messages_key=$messages_key
     data.enable_thinking_default=$enable_thinking_default

@@ -8,8 +8,8 @@ dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Q
 dflash_draft_config_path=${dflash_draft_config_path:-$dflash_draft_path/config.json}
 
 nnodes=${nnodes:-1}
-node_rank=${RANK:-0}
-master_addr=${MASTER_ADDR:-localhost}
+node_rank=$ARNOLD_ID #${RANK:-0}
+master_addr=${ARNOLD_WORKER_0_HOST:-localhost}
 master_port=${MASTER_PORT:-29500}
 usp_size=${usp_size:-4}
 ep_size=${ep_size:-8}
@@ -18,27 +18,21 @@ seqlen_bucket_size=${seqlen_bucket_size:-4096}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_dflash_warmup}
-# default_local_dir=/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}
-default_local_dir=checkpoints/${project_name}/${exp_name}
+default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # ===================================== Profiler =====================================
 # Enable with: profile=1 bash run_...sh
-#   torch CUDA memory snapshots (torch.cuda._record_memory_history) for locating the
-#   memory bottleneck: peak allocations, fragmentation, and per-callsite attribution.
-# The snapshot is dumped at profile_end and captures the allocation history recorded
-# since process start (up to trace_alloc_max_entries events); only profile_ranks are
-# captured. Profile past warmup so the (finite, bucketed) set of kernel shapes has
-# already autotuned/compiled -- this captures steady-state memory, not one-off
-# compile scratch. Load the resulting .pickle at https://docs.pytorch.org/memory_viz
-profile=${profile:-1}
-profile_start=${profile_start:-5}
-profile_end=${profile_end:-6}
-profile_save_path=${profile_save_path:-outputs/profile/${exp_name}}
-trace_alloc_max_entries=${trace_alloc_max_entries:-200000}
-stack_depth=${stack_depth:-32}
+#   torch.profiler chrome traces (in-process, no launcher wrapper).
+# Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
+# Profile past warmup so the (finite, bucketed) set of kernel shapes has already
+# autotuned/compiled -- this captures steady-state step time, not one-off compile cost.
+profile=${profile:-0}
+profile_start=${profile_start:-20}
+profile_end=${profile_end:-22}
+profile_contents=${profile_contents:-[cuda,cpu,stack]}
 profile_ranks=${profile_ranks:-[0]}
 PROFILER=()
 if [ "$profile" = "1" ]; then
@@ -46,10 +40,8 @@ if [ "$profile" = "1" ]; then
         trainer.profile_interval=[$profile_start,$profile_end]
         profiler.enable=True
         profiler.ranks=$profile_ranks
-        profiler.tool=torch_memory
-        profiler.save_path=$profile_save_path
-        profiler.tool_config.torch_memory.trace_alloc_max_entries=$trace_alloc_max_entries
-        profiler.tool_config.torch_memory.stack_depth=$stack_depth
+        profiler.tool=torch
+        profiler.tool_config.torch.contents=$profile_contents
     )
 fi
 
@@ -58,12 +50,13 @@ dflash_block_size=${dflash_block_size:-16}
 dflash_num_anchors=${dflash_num_anchors:-512}
 dflash_lr=${dflash_lr:-6e-4}
 dflash_weight_decay=${dflash_weight_decay:-0.01}
-dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
+dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-null}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
-dflash_loss_type=${dflash_loss_type:-ce}
+dflash_loss_type=${dflash_loss_type:-e2e_tv}
 dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity:-token}
 dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data =====================================
 train_files="["
@@ -75,14 +68,14 @@ train_files="${train_files%,}]"
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
 max_length=${max_length:-65536}
-max_token_len_per_gpu=${max_token_len_per_gpu:-16384}
+micro_batch_size_per_gpu=${micro_batch_size_per_gpu:-8}
 train_batch_size=${train_batch_size:-32}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
 lr_warmup_steps_ratio=${lr_warmup_steps_ratio:-0.04}
 total_epochs=${total_epochs:-6}
-total_training_steps=${total_training_steps:-null}
+total_training_steps=${total_training_steps:-10}
 save_freq=${save_freq:-1000}
 test_freq=${test_freq:--1}
 
@@ -102,6 +95,7 @@ DFLASH_CONFIG=(
     model.dflash.loss_backend=$dflash_loss_backend
     model.dflash.method=dflash
     model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens
+    model.dflash.e2e_tv_reduce_granularity=$dflash_e2e_tv_reduce_granularity
 )
 if [ -n "$dflash_loss_decay_gamma" ]; then
     DFLASH_CONFIG+=(model.dflash.loss_decay_gamma=$dflash_loss_decay_gamma)
@@ -112,11 +106,11 @@ DATA=(
     data.train_files="$train_files"
     data.val_files=null
     data.train_batch_size=$train_batch_size
+    data.micro_batch_size_per_gpu=$micro_batch_size_per_gpu
     data.train_max_samples=$train_max_samples
     data.pad_mode=no_padding
-    data.use_dynamic_bsz=True
+    data.use_dynamic_bsz=False
     data.max_length=$max_length
-    data.max_token_len_per_gpu=$max_token_len_per_gpu
     data.truncation=right
     data.messages_key=$messages_key
     data.enable_thinking_default=$enable_thinking_default

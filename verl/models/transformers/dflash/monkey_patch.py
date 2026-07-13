@@ -263,12 +263,15 @@ def _run_dflash_branch(model: nn.Module, output):
     # same FSDP2 reshard-free reason as ``logits_fn``: the chunked / triton kernels
     # save this weight for their backward recompute, after the base unit may have
     # resharded.
-    # KL / TV / e2e_tv additionally need the base final pre-logit hidden (the
-    # teacher next-token distribution); CE does not.
+    # KL / TV / e2e_tv need the base final pre-logit hidden (the teacher next-token
+    # distribution) for the loss; every loss type (incl. CE) uses it for the
+    # rejection-sampling TV acceptance metrics. Gather it whenever the final-norm hook
+    # captured it (grad-free), so CE only pays the gather + a no-grad teacher projection
+    # for the metric -- the loss math is unchanged.
     loss_type = getattr(cfg, "loss_type", "ce")
     lm_head_weight = _full_detach(lm_weight).clone()
     target_final_hidden = None
-    if loss_type in ("kl", "tv", "e2e_tv"):
+    if getattr(model, "_dflash_final_hidden", None) is not None:
         target_final_hidden = _gather_final_hidden(model, inputs)
 
     loss, metrics = dflash_train_forward(
@@ -292,6 +295,7 @@ def _run_dflash_branch(model: nn.Module, output):
         lm_head_weight=lm_head_weight,
         target_final_hidden=target_final_hidden,
         kl_direction=getattr(cfg, "kl_direction", "forward"),
+        e2e_tv_reduce_granularity=getattr(cfg, "e2e_tv_reduce_granularity", "block"),
         loss_temperature=getattr(cfg, "loss_temperature", 1.0),
         loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),
         loss_backend=getattr(cfg, "loss_backend", "chunked"),
@@ -474,18 +478,22 @@ def apply_dflash_monkey_patch(
         base_layers[lid].register_forward_hook(_make_capture_hook(model, lid)) for lid in target_layer_ids
     ]
 
-    # KL / TV distillation needs the base final pre-logit hidden (the teacher
-    # next-token distribution); capture it from the model's final norm. The hook
-    # no-ops unless DFlash is active, so it is harmless for the CE path too.
-    if getattr(dflash_config, "loss_type", "ce") in ("kl", "tv", "e2e_tv"):
-        final_norm = _locate_final_norm(model)
-        if final_norm is None:
-            raise RuntimeError(
-                "DFlash dflash.loss_type='kl'/'tv'/'e2e_tv' needs the base model's final norm to build "
-                "the teacher distribution, but it could not be located. Use loss_type='ce' or expose "
-                "a `.model.norm` / `.norm` module."
-            )
+    # Capture the base final pre-logit hidden (the teacher next-token distribution)
+    # from the model's final norm. KL / TV / e2e_tv need it for the loss; every loss
+    # type (incl. CE) uses it for the rejection-sampling TV acceptance metrics. The
+    # hook no-ops unless DFlash is active, so it is harmless / cheap for CE. When the
+    # final norm can't be located we hard-fail only for the losses that require it (the
+    # metric silently degrades for CE rather than breaking training).
+    _dflash_loss_type = getattr(dflash_config, "loss_type", "ce")
+    final_norm = _locate_final_norm(model)
+    if final_norm is not None:
         model._dflash_hook_handles.append(final_norm.register_forward_hook(_make_final_hidden_hook(model)))
+    elif _dflash_loss_type in ("kl", "tv", "e2e_tv"):
+        raise RuntimeError(
+            "DFlash dflash.loss_type='kl'/'tv'/'e2e_tv' needs the base model's final norm to build "
+            "the teacher distribution, but it could not be located. Use loss_type='ce' or expose "
+            "a `.model.norm` / `.norm` module."
+        )
 
     # Make sure the draft decoder layer class is recognized by FSDP wrap policy
     # (relevant when the engine shards via _no_split_modules).

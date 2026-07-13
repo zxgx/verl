@@ -38,6 +38,7 @@ import torch.nn.functional as F
 
 from verl.models.transformers.dflash.dflash_model import DFlashDraftTransformer
 from verl.models.transformers.dflash.online import (
+    _aggregate_e2e_tv,
     _packed_position_ids,
     create_dflash_sdpa_mask_packed,
     dflash_train_forward,
@@ -401,10 +402,73 @@ def test_distillation_loss_forward_backward_cpu(loss_type, backend):
     for key in ("dflash/accuracy", "dflash/loss", "dflash/ce", "dflash/acceptance_length"):
         assert key in metrics
 
+    # Rejection-sampling (TV-based) metrics are emitted for EVERY loss type here (the
+    # teacher target_final_hidden is provided), reusing the loss's own vocab sweep.
+    sampling_keys = ["dflash/sampling_accuracy", "dflash/sampling_est_acceptance_length"]
+    sampling_keys += [f"dflash/sampling_acc_next_{k}" for k in range(2, BLOCK_SIZE + 1)]
+    for key in sampling_keys:
+        assert key in metrics
+    assert 0.0 <= metrics["dflash/sampling_accuracy"] <= 1.0
+    assert 1.0 <= metrics["dflash/sampling_est_acceptance_length"] <= BLOCK_SIZE
+
     loss.backward()
     draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
     assert draft_grad > 0, "draft body received no gradient from the distillation loss"
     # The shared lm_head weight is fed in detached -> must never accumulate grad.
+    assert lm_weight.grad is None
+
+
+def test_e2e_tv_reduce_granularity_block_vs_token():
+    """block == mean over draft blocks; token == gamma-weighted (per-step) mean.
+
+    The kept per-step TV distances are scattered back onto a ``(n_own, block_size-1)``
+    grid via ``keep_idx``. With two blocks of different valid-step counts the two
+    granularities must disagree, and the token numerator must equal
+    ``sum_b gamma_b * e2e_b`` (a mean over every valid step-prefix).
+    """
+    from verl.models.transformers.draft_loss import e2e_multi_step_tv
+
+    block_size = 4  # k = 3 draft steps per block
+    n_own = 2
+    # Block 0: all 3 steps supervised (positions 1,2,3). Block 1: only step 1.
+    keep_idx = torch.tensor([1, 2, 3, block_size + 1])
+    tv_per_token = torch.tensor([0.2, 0.3, 0.4, 0.5])
+
+    # Reference grid mirrors _aggregate_e2e_tv's scatter.
+    tv_grid = torch.tensor([[0.2, 0.3, 0.4], [0.5, 0.0, 0.0]])
+    valid_grid = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
+    e2e, gamma = e2e_multi_step_tv(tv_grid, valid_grid)
+    assert [float(g) for g in gamma] == [3.0, 1.0]
+
+    num_b, w_b = _aggregate_e2e_tv(
+        tv_per_token=tv_per_token, keep_idx=keep_idx, n_own=n_own, block_size=block_size, granularity="block"
+    )
+    num_t, w_t = _aggregate_e2e_tv(
+        tv_per_token=tv_per_token, keep_idx=keep_idx, n_own=n_own, block_size=block_size, granularity="token"
+    )
+
+    torch.testing.assert_close(num_b, e2e.sum())
+    torch.testing.assert_close(w_b, torch.tensor(2.0))
+    torch.testing.assert_close(num_t, (gamma * e2e).sum())
+    torch.testing.assert_close(w_t, torch.tensor(4.0))  # 3 + 1 valid steps
+    assert abs(float(num_b / w_b) - float(num_t / w_t)) > 1e-4
+
+
+@pytest.mark.parametrize("granularity", ["block", "token"])
+def test_e2e_tv_granularity_forward_backward_cpu(granularity):
+    """The DFlash e2e_tv forward runs and backprops under both granularities."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.train()
+    kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, "e2e_tv", "chunked")
+    kwargs["e2e_tv_reduce_granularity"] = granularity
+
+    draft.zero_grad(set_to_none=True)
+    loss, _ = dflash_train_forward(**kwargs)
+    assert loss is not None and torch.isfinite(loss)
+    loss.backward()
+    draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
+    assert draft_grad > 0
     assert lm_weight.grad is None
 
 

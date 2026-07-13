@@ -93,6 +93,7 @@ __all__ = [
     "compute_token_loss",
     "compute_token_loss_with_metrics",
     "student_argmax_and_ce",
+    "student_teacher_tv",
     "e2e_multi_step_tv",
 ]
 
@@ -394,6 +395,7 @@ if _TRITON_AVAILABLE:
         d_logit_ptr,  # (T, V) fp32 grad w.r.t. *student* pre-tau logits output
         argmax_ptr,  # (T,) int64 student argmax index output (metrics only)
         metric_ce_ptr,  # (T,) fp32 hard-label CE at temperature 1 output (metrics only)
+        metric_tv_ptr,  # (T,) fp32 per-token TV distance d_TV(p_s, p_t) output (COMPUTE_TV only)
         T,
         V,
         s_tau,
@@ -401,6 +403,7 @@ if _TRITON_AVAILABLE:
         MODE: tl.constexpr,
         COMPUTE_GRAD: tl.constexpr,
         COMPUTE_METRICS: tl.constexpr,
+        COMPUTE_TV: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -440,7 +443,9 @@ if _TRITON_AVAILABLE:
                 take = blk_max > am_val
                 am_val = tl.where(take, blk_max, am_val)
                 am_idx = tl.where(take, off + blk_aidx, am_idx)
-            if MODE != 0:
+            # Teacher LSE is needed for the loss (MODE != CE) and for the TV metric
+            # (COMPUTE_TV, which also covers CE where the teacher is otherwise unused).
+            if MODE != 0 or COMPUTE_TV:
                 t = tl.load(t_row + cols, mask=mask, other=-float("inf"))
                 blk_tmax = tl.max(t, axis=0)
                 new_tmax = tl.maximum(t_max, blk_tmax)
@@ -486,23 +491,37 @@ if _TRITON_AVAILABLE:
                 g_bar += tl.sum(tl.where(mask, p_s * g, 0.0), axis=0)
 
         # --- pass 2: loss accumulation (KL/TV) + per-logit gradient ---
+        # The rejection-sampling acceptance metric rides this same sweep when
+        # COMPUTE_TV: tv_acc = 0.5 * sum_v |p_s - p_t| = d_TV(p_s, p_t) (== 1 - accept).
+        # For KL it reuses the teacher probs already loaded for the loss; for CE it loads
+        # the teacher only here. COMPUTE_TV is never set for MODE == TV (the loss is the
+        # TV distance, reused directly by the caller), so no branch is needed there.
         loss_acc = 0.0
+        tv_acc = 0.0
         for off in range(0, V, BLOCK_V):
             cols = off + tl.arange(0, BLOCK_V)
             mask = cols < V
             lp_s = tl.load(s_row + cols, mask=mask, other=-float("inf")) - s_lse
             p_s = tl.exp(lp_s)
             if MODE == 0:  # CE
+                if COMPUTE_TV:
+                    p_t = tl.exp(tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse)
+                    tv_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
                 tgt = tl.load(target_ptr + row)
                 d = p_s - (cols == tgt).to(tl.float32)
             elif MODE == 1:  # forward KL: sum p_t (log p_t - log p_s)
                 lp_t = tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse
                 p_t = tl.exp(lp_t)
                 loss_acc += tl.sum(tl.where(mask, p_t * (lp_t - lp_s), 0.0), axis=0)
+                if COMPUTE_TV:
+                    tv_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
                 d = p_s - p_t
             elif MODE == 2:  # reverse KL: sum p_s (log p_s - log p_t)
                 lp_t = tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse
                 loss_acc += tl.sum(tl.where(mask, p_s * (lp_s - lp_t), 0.0), axis=0)
+                if COMPUTE_TV:
+                    p_t = tl.exp(lp_t)
+                    tv_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
                 d = p_s * ((lp_s - lp_t) - rkl)
             else:  # TV: 0.5 sum |p_s - p_t|
                 p_t = tl.exp(tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse)
@@ -513,16 +532,21 @@ if _TRITON_AVAILABLE:
 
         if MODE != 0:
             tl.store(loss_ptr + row, loss_acc)
+        if COMPUTE_TV:
+            tl.store(metric_tv_ptr + row, tv_acc)
 
 
-def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau, compute_metrics=False):
+def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau, compute_metrics=False, compute_tv=False):
     """Run the fused kernel over one ``(T, V)`` logit chunk.
 
-    Returns ``(loss, d_logit, (argmax, metric_ce))`` -- ``d_logit`` is ``None`` when
-    ``compute_grad`` is False; ``argmax`` / ``metric_ce`` are ``None`` when
-    ``compute_metrics`` is False. The metrics (student argmax + hard-label CE at
-    temperature 1) are produced inside the same kernel sweep that computes the loss,
-    so they cost no extra ``lm_head`` projection.
+    Returns ``(loss, d_logit, (argmax, metric_ce, metric_tv))`` -- ``d_logit`` is
+    ``None`` when ``compute_grad`` is False; ``argmax`` / ``metric_ce`` are ``None``
+    when ``compute_metrics`` is False; ``metric_tv`` is ``None`` unless ``compute_tv``.
+    The metrics (student argmax + hard-label CE at temperature 1, and the per-token TV
+    distance ``d_TV(p_s, p_t)``) are produced inside the same kernel sweep that computes
+    the loss, so they cost no extra ``lm_head`` projection (for CE the TV metric only
+    adds a teacher load, since CE's loss has no teacher term). ``compute_tv`` requires a
+    real ``t_logits``.
 
     All pointer inputs are forced contiguous: the kernel addresses rows / labels
     with unit stride, but the upstream grad handed to ``backward`` is often a
@@ -534,7 +558,7 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau,
     loss = torch.empty(T, dtype=torch.float32, device=s_logits.device)
     d_logit = torch.empty_like(s_logits) if compute_grad else s_logits
     if t_logits is None:
-        t_logits = s_logits  # CE: pointer must be valid but is never read
+        t_logits = s_logits  # CE (no TV): pointer must be valid but is never read
     else:
         t_logits = t_logits.contiguous()
     if target_ids is None:
@@ -553,6 +577,7 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau,
         # out when COMPUTE_METRICS is False).
         argmax = target_ids
         metric_ce = loss
+    metric_tv = torch.empty(T, dtype=torch.float32, device=s_logits.device) if compute_tv else loss
     block_v = min(triton.next_power_of_2(V), 8192)
     _draft_loss_kernel[(T,)](
         s_logits,
@@ -563,6 +588,7 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau,
         d_logit,
         argmax,
         metric_ce,
+        metric_tv,
         T,
         V,
         float(s_tau),
@@ -570,9 +596,14 @@ def _launch(mode, s_logits, t_logits, target_ids, grad_out, compute_grad, s_tau,
         MODE=mode,
         COMPUTE_GRAD=compute_grad,
         COMPUTE_METRICS=compute_metrics,
+        COMPUTE_TV=compute_tv,
         BLOCK_V=block_v,
     )
-    metrics = (argmax, metric_ce) if compute_metrics else (None, None)
+    metrics = (
+        argmax if compute_metrics else None,
+        metric_ce if compute_metrics else None,
+        metric_tv if compute_tv else None,
+    )
     return loss, (d_logit if compute_grad else None), metrics
 
 
@@ -633,54 +664,62 @@ class _TritonFn(torch.autograd.Function):
 
 class _TritonLossMetricsFn(torch.autograd.Function):
     """Like :class:`_TritonFn`, but the fused kernel *also* returns the no-grad
-    metrics (student argmax-correctness + hard-label CE at temperature 1) computed
-    from the very same logit sweep, so the metrics no longer cost a second
-    ``lm_head`` projection (the old ``student_argmax_and_ce`` pass).
+    metrics (student argmax-correctness + hard-label CE at temperature 1, and -- when
+    ``compute_tv`` -- the per-token TV distance ``d_TV(p_s, p_t)``) computed from the
+    very same logit sweep, so the metrics no longer cost a second ``lm_head`` projection
+    (the old ``student_argmax_and_ce`` pass). For CE the TV metric only adds a teacher
+    load to the sweep (CE's loss itself has no teacher term).
 
-    Returns ``(loss, correct, ce)``; ``correct`` / ``ce`` are marked
-    non-differentiable. The backward is identical to :class:`_TritonFn` -- only the
-    loss carries gradient.
+    Returns ``(loss, correct, ce, tv)``; ``correct`` / ``ce`` / ``tv`` are marked
+    non-differentiable (``tv`` is a zeros placeholder when ``compute_tv`` is False). The
+    backward is identical to :class:`_TritonFn` -- only the loss carries gradient.
     """
 
     @staticmethod
-    def forward(ctx, s_h, s_w, t_h, t_w, target_ids, mode, s_tau, t_tau, chunk_size):  # type: ignore[override]
+    def forward(ctx, s_h, s_w, t_h, t_w, target_ids, mode, s_tau, t_tau, chunk_size, compute_tv):  # type: ignore[override]
         _require_triton()
         M = s_h.shape[0]
         V = s_w.shape[0]
         is_ce = mode == _MODE_CE
+        # Teacher logits are read for the loss (KL/TV) and for the TV metric (all modes).
+        need_teacher = (not is_ce) or bool(compute_tv)
         safe_tgt = target_ids.reshape(-1).to(torch.int64).clamp(0, V - 1)
         loss = s_h.new_zeros(M, dtype=torch.float32)
         ce = s_h.new_zeros(M, dtype=torch.float32)
         argmax = torch.zeros(M, dtype=torch.int64, device=s_h.device)
+        tv = s_h.new_zeros(M, dtype=torch.float32)
         with torch.no_grad():
             for start in range(0, M, chunk_size):
                 end = min(start + chunk_size, M)
                 s_logits = _logits_chunk(s_h[start:end], s_w, s_tau)
-                t_logits = None if is_ce else _logits_chunk(t_h[start:end], t_w, t_tau)
-                chunk_loss, _, (chunk_argmax, chunk_ce) = _launch(
-                    mode, s_logits, t_logits, safe_tgt[start:end], None, False, s_tau, compute_metrics=True
+                t_logits = _logits_chunk(t_h[start:end], t_w, t_tau) if need_teacher else None
+                chunk_loss, _, (chunk_argmax, chunk_ce, chunk_tv) = _launch(
+                    mode, s_logits, t_logits, safe_tgt[start:end], None, False, s_tau,
+                    compute_metrics=True, compute_tv=bool(compute_tv),
                 )
                 loss[start:end] = chunk_loss
                 ce[start:end] = chunk_ce
                 argmax[start:end] = chunk_argmax
+                if compute_tv:
+                    tv[start:end] = chunk_tv
         correct = argmax == safe_tgt
         ctx.save_for_backward(s_h, s_w, t_h, t_w, safe_tgt)
         ctx.mode = int(mode)
         ctx.is_ce = bool(is_ce)
         ctx.s_tau, ctx.t_tau, ctx.chunk_size = float(s_tau), float(t_tau), int(chunk_size)
-        ctx.mark_non_differentiable(correct, ce)
-        return loss, correct, ce
+        ctx.mark_non_differentiable(correct, ce, tv)
+        return loss, correct, ce, tv
 
     @staticmethod
-    def backward(ctx, grad_loss, grad_correct, grad_ce):  # type: ignore[override]
-        # Only ``loss`` is differentiable; ``correct`` / ``ce`` are metrics.
+    def backward(ctx, grad_loss, grad_correct, grad_ce, grad_tv):  # type: ignore[override]
+        # Only ``loss`` is differentiable; ``correct`` / ``ce`` / ``tv`` are metrics.
         s_h, s_w, t_h, t_w, target_ids = ctx.saved_tensors
         mode, s_tau, t_tau, chunk_size = ctx.mode, ctx.s_tau, ctx.t_tau, ctx.chunk_size
         M, H = s_h.shape
         V = s_w.shape[0]
         need_dh, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if not (need_dh or need_dw):
-            return None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None
         d_s_h = torch.zeros_like(s_h) if need_dh else None
         d_s_w_acc = torch.zeros(V, H, device=s_w.device, dtype=torch.float32) if need_dw else None
         with torch.no_grad():
@@ -696,7 +735,7 @@ class _TritonLossMetricsFn(torch.autograd.Function):
                 if d_s_w_acc is not None:
                     d_s_w_acc += (d_logit_cast.t() @ s_h[start:end].to(s_w.dtype)).float()
         d_s_w = d_s_w_acc.to(s_w.dtype) if d_s_w_acc is not None else None
-        return d_s_h, d_s_w, None, None, None, None, None, None, None
+        return d_s_h, d_s_w, None, None, None, None, None, None, None, None
 
 
 def _empty_teacher_like(s_h, s_w):
@@ -827,19 +866,27 @@ def compute_token_loss_with_metrics(
     kl_direction: str = "forward",
     chunk_size: int = _DEFAULT_CHUNK,
     backend: str = "chunked",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    compute_tv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Per-token loss **and** the logging metrics in one shot.
 
-    Returns ``(loss, correct, ce)`` where ``loss`` is the same gradient-bearing
+    Returns ``(loss, correct, ce, tv)`` where ``loss`` is the same gradient-bearing
     ``(M,)`` vector as :func:`compute_token_loss`, ``correct`` is the per-token
-    ``(student_argmax == target)`` boolean and ``ce`` is the hard-label
-    cross-entropy at temperature 1 -- i.e. exactly what :func:`student_argmax_and_ce`
-    returns, but computed *without a second* ``lm_head`` projection.
+    ``(student_argmax == target)`` boolean, ``ce`` is the hard-label cross-entropy at
+    temperature 1 -- i.e. exactly what :func:`student_argmax_and_ce` returns, but
+    computed *without a second* ``lm_head`` projection -- and ``tv`` is the per-token
+    total-variation distance ``d_TV(p_s, p_t)`` between the student and teacher
+    next-token distributions (the rejection-sampling per-step acceptance is
+    ``1 - d_TV``; Bebop, arXiv:2606.12370). ``tv`` is ``None`` unless ``compute_tv`` is
+    set and a teacher distribution is available.
 
     For ``backend="triton"`` the metrics are folded into the fused loss kernel's
-    existing vocab sweep (the optimization). For ``"chunked"`` / ``"torch"`` (and
-    CPU / no-triton) it transparently falls back to ``compute_token_loss`` followed
-    by ``student_argmax_and_ce`` -- identical numbers, just not fused.
+    existing vocab sweep (the optimization): for ``kl`` / ``tv`` the TV metric reuses
+    the teacher probabilities the loss already streams, and for ``ce`` it only adds a
+    teacher load (``tv`` loss reuses the loss value directly). For ``"chunked"`` /
+    ``"torch"`` (and CPU / no-triton) it transparently falls back to
+    ``compute_token_loss`` followed by ``student_argmax_and_ce`` (+ a chunked TV pass)
+    -- identical numbers, just not fused.
 
     ``target_ids`` is required for *all* loss types here (the metrics always need the
     realized next token), unlike :func:`compute_token_loss` where ``kl`` / ``tv`` do
@@ -853,16 +900,29 @@ def compute_token_loss_with_metrics(
     M = student_hidden.shape[0]
     if M == 0:
         empty = student_hidden.new_zeros(0, dtype=torch.float32)
-        return empty, torch.zeros(0, dtype=torch.bool, device=student_hidden.device), empty.clone()
+        tv = empty.clone() if compute_tv else None
+        return empty, torch.zeros(0, dtype=torch.bool, device=student_hidden.device), empty.clone(), tv
 
     if loss_type != "ce" and teacher_hidden is None:
         raise ValueError(f"loss_type={loss_type!r} requires teacher_hidden")
+
+    # The rejection-sampling TV metric needs both distributions. It is available when
+    # the loss is TV itself (reuse) or a teacher distribution is supplied.
+    want_tv = compute_tv and (loss_type == "tv" or teacher_hidden is not None)
+    # For the ``tv`` loss the per-token loss *is* d_TV, so reuse it (never recompute).
+    reuse_tv_from_loss = want_tv and loss_type == "tv"
 
     # Fused fast path: the triton kernel emits the metrics alongside the loss.
     if backend == "triton" and is_triton_available():
         if loss_type == "ce":
             mode = _MODE_CE
-            t_h, t_w = _empty_teacher_like(student_hidden, lm_head_weight)
+            if want_tv:
+                t_w = (teacher_weight if teacher_weight is not None else lm_head_weight).detach()
+                t_h = teacher_hidden.detach()
+                kernel_tv = True
+            else:
+                t_h, t_w = _empty_teacher_like(student_hidden, lm_head_weight)
+                kernel_tv = False
         else:
             t_w = (teacher_weight if teacher_weight is not None else lm_head_weight).detach()
             t_h = teacher_hidden.detach()
@@ -870,10 +930,18 @@ def compute_token_loss_with_metrics(
                 mode = _MODE_KL_FWD if kl_direction == "forward" else _MODE_KL_REV
             else:  # tv
                 mode = _MODE_TV
-        loss, correct, ce = _TritonLossMetricsFn.apply(
-            student_hidden, lm_head_weight, t_h, t_w, target_ids, mode, temperature, teacher_temperature, chunk_size
+            kernel_tv = want_tv and not reuse_tv_from_loss  # tv loss reuses the loss value
+        loss, correct, ce, tv_raw = _TritonLossMetricsFn.apply(
+            student_hidden, lm_head_weight, t_h, t_w, target_ids, mode,
+            temperature, teacher_temperature, chunk_size, kernel_tv,
         )
-        return loss, correct, ce
+        if reuse_tv_from_loss:
+            tv = loss.detach()
+        elif kernel_tv:
+            tv = tv_raw
+        else:
+            tv = None
+        return loss, correct, ce, tv
 
     # Fallback: unfused but identical numbers (the loss backend + the separate
     # metrics pass). Used on CPU / when triton is unavailable, and for the
@@ -892,7 +960,21 @@ def compute_token_loss_with_metrics(
         backend=backend,
     )
     correct, ce = student_argmax_and_ce(student_hidden, lm_head_weight, target_ids, chunk_size)
-    return loss, correct, ce
+    if reuse_tv_from_loss:
+        tv = loss.detach()
+    elif want_tv:
+        tv = student_teacher_tv(
+            student_hidden,
+            lm_head_weight,
+            teacher_hidden,
+            teacher_weight if teacher_weight is not None else lm_head_weight,
+            temperature,
+            teacher_temperature,
+            chunk_size,
+        )
+    else:
+        tv = None
+    return loss, correct, ce, tv
 
 
 @torch.no_grad()
@@ -923,6 +1005,32 @@ def student_argmax_and_ce(
         ce[start:end] = lse - tgt
         correct[start:end] = logits.argmax(dim=-1) == safe_targets[start:end]
     return correct, ce
+
+
+@torch.no_grad()
+def student_teacher_tv(
+    s_h: torch.Tensor,
+    s_w: torch.Tensor,
+    t_h: torch.Tensor,
+    t_w: torch.Tensor,
+    s_tau: float = 1.0,
+    t_tau: float = 1.0,
+    chunk_size: int = _DEFAULT_CHUNK,
+) -> torch.Tensor:
+    """Per-token TV distance ``0.5 * ||p_s - p_t||_1``, no grad, streamed in chunks.
+
+    The unfused metrics fallback (CPU / no-triton / ``torch`` / ``chunked`` backends)
+    for the rejection-sampling acceptance metric. Numerically identical to
+    :func:`tv_reference` but computed without materializing a global ``(M, V)`` slab.
+    """
+    M = s_h.shape[0]
+    tv = s_h.new_zeros(M, dtype=torch.float32)
+    for start in range(0, M, chunk_size):
+        end = min(start + chunk_size, M)
+        p_s = _logits_chunk(s_h[start:end], s_w, s_tau).softmax(dim=-1)
+        p_t = _logits_chunk(t_h[start:end], t_w, t_tau).softmax(dim=-1)
+        tv[start:end] = 0.5 * (p_s - p_t).abs().sum(dim=-1)
+    return tv
 
 
 def e2e_multi_step_tv(

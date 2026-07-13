@@ -29,7 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from verl.models.transformers.mtp.online import _shift_ids, mtp_train_forward
+from verl.models.transformers.mtp.online import _aggregate_e2e_tv, _shift_ids, mtp_train_forward
 
 HIDDEN = 32
 VOCAB = 128
@@ -263,20 +263,86 @@ def test_loss_variants_forward_backward(loss_type, num_steps):
     torch.manual_seed(123)
     target_final_hidden = torch.randn(input_ids.shape[0], HIDDEN)
 
-    kwargs = dict(num_steps=num_steps, loss_type=loss_type, loss_backend="chunked", loss_chunk_size=16)
-    if loss_type != "ce":
-        kwargs.update(lm_head_weight=lm_w.detach(), target_final_hidden=target_final_hidden)
+    # Provide the shared lm_head + teacher for every loss type (incl. ce) so the
+    # rejection-sampling TV acceptance metrics can be computed.
+    kwargs = dict(
+        num_steps=num_steps, loss_type=loss_type, loss_backend="chunked", loss_chunk_size=16,
+        lm_head_weight=lm_w.detach(), target_final_hidden=target_final_hidden,
+    )
 
     mtp.zero_grad(set_to_none=True)
     loss, metrics = mtp_train_forward(
         mtp, input_ids, target_hidden, loss_mask, cu_seqlens, embed_fn, logits_fn, **kwargs
     )
     assert torch.isfinite(loss)
+
+    # Rejection-sampling (TV-based) metrics are emitted for EVERY loss type here (a
+    # teacher is provided), reusing the loss's own vocab sweep.
+    sampling_keys = ["mtp/sampling_accuracy", "mtp/sampling_est_acceptance_length"]
+    sampling_keys += [f"mtp/sampling_acc_next_{d + 2}" for d in range(num_steps)]
+    for key in sampling_keys:
+        assert key in metrics
+    assert 0.0 <= metrics["mtp/sampling_accuracy"] <= 1.0
+    assert 1.0 <= metrics["mtp/sampling_est_acceptance_length"] <= 1.0 + num_steps + 1e-6
+
     loss.backward()
 
     grad = sum(p.grad.abs().sum().item() for p in mtp.parameters() if p.grad is not None)
     assert grad > 0, f"{loss_type}: MTP head received no gradient"
     # teacher / shared lm_head is fed detached -> must never accumulate grad.
+    assert lm_w.grad is None
+
+
+def test_e2e_tv_reduce_granularity_block_vs_token():
+    """block == mean over anchor blocks; token == gamma-weighted (per-step) mean.
+
+    Two anchors with different valid-step counts (gamma=3 and gamma=1) must give a
+    different reduction under the two granularities, and the token numerator must
+    equal ``sum_b gamma_b * e2e_b`` (a mean over every valid step-prefix).
+    """
+    from verl.models.transformers.draft_loss import e2e_multi_step_tv
+
+    # (total_nnz=2 anchors, K=3 steps). Anchor 0 fully valid (gamma=3), anchor 1
+    # only its depth-0 step valid (gamma=1).
+    tv_cols = [
+        torch.tensor([0.2, 0.4]),
+        torch.tensor([0.5, 0.9]),  # anchor 1's depth-1 TV is masked out (invalid)
+        torch.tensor([0.3, 0.7]),
+    ]
+    valid_grid = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0]])
+    e2e, gamma = e2e_multi_step_tv(torch.stack(tv_cols, dim=1), valid_grid)
+    assert [float(g) for g in gamma] == [3.0, 1.0]
+
+    num_b, w_b = _aggregate_e2e_tv(tv_cols, valid_grid, granularity="block")
+    num_t, w_t = _aggregate_e2e_tv(tv_cols, valid_grid, granularity="token")
+
+    torch.testing.assert_close(num_b, e2e.sum())
+    torch.testing.assert_close(w_b, torch.tensor(2.0))
+    torch.testing.assert_close(num_t, (gamma * e2e).sum())
+    torch.testing.assert_close(w_t, torch.tensor(4.0))  # 3 + 1 valid steps
+    # The differing gamma weights make the two reduced losses genuinely disagree.
+    assert abs(float(num_b / w_b) - float(num_t / w_t)) > 1e-4
+
+
+def test_e2e_tv_token_granularity_forward_backward():
+    """The MTP forward runs and backprops correctly under token granularity."""
+    torch.manual_seed(5)
+    mtp = _StubMTP()
+    embed_fn, logits_fn, lm_w = _frozen_embed_and_lm()
+    input_ids, loss_mask, cu_seqlens, target_hidden = _make_inputs()
+    target_final_hidden = torch.randn(input_ids.shape[0], HIDDEN)
+
+    mtp.zero_grad(set_to_none=True)
+    loss, _ = mtp_train_forward(
+        mtp, input_ids, target_hidden, loss_mask, cu_seqlens, embed_fn, logits_fn,
+        num_steps=3, loss_type="e2e_tv", loss_backend="chunked", loss_chunk_size=16,
+        lm_head_weight=lm_w.detach(), target_final_hidden=target_final_hidden,
+        e2e_tv_reduce_granularity="token",
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    grad = sum(p.grad.abs().sum().item() for p in mtp.parameters() if p.grad is not None)
+    assert grad > 0
     assert lm_w.grad is None
 
 

@@ -214,10 +214,12 @@ def _run_mtp_branch(model: nn.Module, output):
     # their backward recompute, after the base unit may have resharded.
     loss_type = getattr(cfg, "loss_type", "ce")
     lm_head_weight = _full_detach(lm_weight).clone()
-    # kl/tv/e2e_tv read the teacher distribution at (global) label positions that may
-    # live on a neighbouring SP rank, so gather the (detached, grad-free) base hidden to
-    # the full sequence for them; ce needs no teacher.
-    target_final_hidden = _gather_mtp_hidden(model, inputs) if loss_type in ("kl", "tv", "e2e_tv") else None
+    # The teacher distribution is read at (global) label positions that may live on a
+    # neighbouring SP rank, so gather the (detached, grad-free) base hidden to the full
+    # sequence. kl/tv/e2e_tv need it for the loss; every loss type (incl. ce) uses it for
+    # the rejection-sampling TV acceptance metrics. It carries no grad, so for ce this
+    # only adds the gather + a no-grad teacher projection for the metric.
+    target_final_hidden = _gather_mtp_hidden(model, inputs)
 
     loss, metrics = mtp_train_forward(
         mtp_module=model.mtp_module,
@@ -234,6 +236,7 @@ def _run_mtp_branch(model: nn.Module, output):
         lm_head_weight=lm_head_weight,
         target_final_hidden=target_final_hidden,
         kl_direction=getattr(cfg, "kl_direction", "forward"),
+        e2e_tv_reduce_granularity=getattr(cfg, "e2e_tv_reduce_granularity", "block"),
         loss_temperature=getattr(cfg, "loss_temperature", 1.0),
         loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),
         loss_backend=getattr(cfg, "loss_backend", "chunked"),

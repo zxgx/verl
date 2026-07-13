@@ -101,6 +101,10 @@ mtp:
   loss_type: ce
   # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
   kl_direction: forward
+  # Reduction granularity for loss_type=="e2e_tv" (ignored by ce/kl/tv): "block"
+  # (default, mean over draft blocks) or "token" (weight each block by its valid-
+  # step count gamma, i.e. a per-step mean matching the ce/kl/tv reduction).
+  e2e_tv_reduce_granularity: block
   # Student / teacher softmax temperatures for the kl / tv distillation losses.
   loss_temperature: 1.0
   loss_teacher_temperature: 1.0
@@ -165,6 +169,10 @@ dflash:
   loss_type: ce
   # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
   kl_direction: forward
+  # Reduction granularity for loss_type=="e2e_tv" (ignored by ce/kl/tv): "block"
+  # (default, mean over draft blocks) or "token" (weight each block by its valid-
+  # step count gamma, i.e. a per-step mean matching the ce/kl/tv reduction).
+  e2e_tv_reduce_granularity: block
   # Student / teacher softmax temperatures for the kl / tv distillation losses.
   loss_temperature: 1.0
   loss_teacher_temperature: 1.0

@@ -190,6 +190,7 @@ def mtp_train_forward(
     lm_head_weight: Optional[torch.Tensor] = None,
     target_final_hidden: Optional[torch.Tensor] = None,
     kl_direction: str = "forward",
+    e2e_tv_reduce_granularity: str = "block",
     loss_temperature: float = 1.0,
     loss_teacher_temperature: float = 1.0,
     loss_backend: str = "chunked",
@@ -218,6 +219,9 @@ def mtp_train_forward(
             DFlash draft losses (``draft_loss.py``). For ``kl`` / ``tv`` / ``e2e_tv``
             the teacher distribution for predicting absolute position ``p`` is read
             from ``target_final_hidden[p - 1]`` (the base hidden that produced it).
+        e2e_tv_reduce_granularity: ``"block"`` (default) or ``"token"`` outer
+            normalization for ``loss_type="e2e_tv"`` (see ``_aggregate_e2e_tv``);
+            ignored by the per-token ``ce`` / ``kl`` / ``tv`` losses.
         sp_group / sp_size / sp_rank: Ulysses sequence-parallel context. The module runs
             on this rank's SP-local slice (``target_hidden`` and the sliced next-token
             embeddings / positions); its Ulysses-aware attention reconstructs the full
@@ -288,9 +292,17 @@ def mtp_train_forward(
         pos_local = position_ids
 
     is_e2e = loss_type == "e2e_tv"
+    # The rejection-sampling acceptance metrics (alpha = 1 - d_TV) need a teacher
+    # distribution, available for every loss type (incl. ce) when the shared lm_head and
+    # base final hidden are provided. It rides the loss's own vocab sweep (see
+    # ``_compute_token_loss``), so only ce adds a teacher load. Config-determined, hence
+    # identical across SP ranks (keeps the metrics all-reduce aligned).
+    has_sampling = lm_head_weight is not None and target_final_hidden is not None
     # Per-depth metric grids (no-grad); per-depth differentiable TV grid for e2e.
     correct_grid = torch.zeros(total_nnz, num_steps, device=device)
     valid_grid = torch.zeros(total_nnz, num_steps, device=device)
+    # Per-depth expected acceptance rate alpha = 1 - d_TV(p, q) (no-grad, sampling).
+    alpha_grid = torch.zeros(total_nnz, num_steps, device=device) if has_sampling else None
     tv_cols: list[torch.Tensor] = []
 
     numerator = target_hidden.new_zeros(())
@@ -343,7 +355,7 @@ def mtp_train_forward(
             kept_hidden = mtp_hidden.index_select(0, keep_idx - local_offset)
             kept_targets = target_ids_d.index_select(0, keep_idx)
             kept_label_indices = label_indices.index_select(0, keep_idx)
-            loss_per_token, pred_correct, ce_per_token = _compute_token_loss(
+            loss_per_token, pred_correct, ce_per_token, tv_per_token = _compute_token_loss(
                 loss_type=loss_type,
                 kept_hidden=kept_hidden,
                 kept_targets=kept_targets,
@@ -367,6 +379,9 @@ def mtp_train_forward(
                 step_stats[d, 1] = ce_per_token.float().sum()
                 step_stats[d, 2] = pred_correct.float().sum()
                 step_stats[d, 3] = float(loss_per_token.numel())
+                if alpha_grid is not None and tv_per_token is not None:
+                    # Per-step rejection-sampling acceptance rate alpha = 1 - d_TV(p, q).
+                    alpha_grid[keep_idx, d] = (1.0 - tv_per_token.float()).clamp_(0.0, 1.0)
             if is_e2e:
                 col = mtp_hidden.new_zeros(total_nnz).index_put((keep_idx,), loss_per_token)
                 tv_cols.append(col)
@@ -388,13 +403,16 @@ def mtp_train_forward(
     if not any_supervised and not do_sp:
         zero = prev_hidden.sum() * 0.0
         metrics = {"mtp/loss": 0.0, "mtp/ce": 0.0, "mtp/accuracy": 0.0, "mtp/acceptance_length": 1.0}
+        if has_sampling:
+            metrics["mtp/sampling_accuracy"] = 0.0
+            metrics["mtp/sampling_est_acceptance_length"] = 1.0
         if router_aux is not None:
             zero = zero + router_aux
             metrics["mtp/router_aux_loss"] = float(router_aux.detach())
         return zero, metrics
 
     if is_e2e:
-        numerator, weight_sum = _aggregate_e2e_tv(tv_cols, valid_grid)
+        numerator, weight_sum = _aggregate_e2e_tv(tv_cols, valid_grid, granularity=e2e_tv_reduce_granularity)
     if not any_supervised:
         # This rank's SP slice is empty, but peers may have anchors: keep an
         # on-graph zero numerator (and zero weight) so backward has an op and the
@@ -412,14 +430,16 @@ def mtp_train_forward(
     else:
         loss = numerator / (weight_sum + 1e-6)
 
-    metrics = _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group if do_sp else None)
+    metrics = _build_metrics(
+        step_stats, correct_grid, valid_grid, num_steps, sp_group if do_sp else None, alpha_grid=alpha_grid
+    )
     if router_aux is not None:
         loss = loss + router_aux
         metrics["mtp/router_aux_loss"] = float(router_aux.detach())
     return loss, metrics
 
 
-def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor):
+def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor, granularity: str = "block"):
     """Compose the per-depth TV distances into the multi-step e2e TV loss (Eq. 13).
 
     ``tv_cols`` holds one ``(total_nnz,)`` differentiable TV vector per depth (zero
@@ -427,6 +447,12 @@ def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor):
     depth-0 step is supervised so the composition matches the rollout draft chain.
     Returns ``(numerator, weight_sum)`` (the numerator on-graph) so the caller can
     apply the same SP all-reduce / scaling path as the per-token losses.
+
+    ``granularity`` mirrors :func:`dflash.online._aggregate_e2e_tv`: ``"block"``
+    (default) reduces to a mean over anchor blocks, while ``"token"`` weights each
+    anchor block by its contiguous valid-step count ``gamma`` (a no-grad constant),
+    yielding a per-step mean that matches the per-token ``ce`` / ``kl`` / ``tv``
+    reduction.
     """
     from ..draft_loss import e2e_multi_step_tv
 
@@ -438,15 +464,30 @@ def _aggregate_e2e_tv(tv_cols: list[torch.Tensor], valid_grid: torch.Tensor):
     valid_anchor = valid_grid[anchor_mask]
     e2e, gamma = e2e_multi_step_tv(tv_anchor, valid_anchor)
     block_has = (gamma > 0).to(e2e.dtype)
-    return (e2e * block_has).sum(), block_has.sum()
+    if granularity == "token":
+        weight = gamma.detach() * block_has
+    else:
+        weight = block_has
+    return (e2e * weight).sum(), weight.sum()
 
 
-def _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group=None):
+def _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group=None, alpha_grid=None):
     """Per-depth accuracy / loss + greedy acceptance length, reduced in one host sync.
 
     Under SP partitioning each rank only filled its own anchor slice, so the packed
     stat vector is all-reduced (SUM) across ``sp_group`` to report full-batch metrics.
+
+    When ``alpha_grid`` is provided (a teacher distribution is available, i.e. any loss
+    type with the shared lm_head + base final hidden) it holds the per-depth
+    rejection-sampling acceptance rate ``alpha = 1 - d_TV(p, q)`` (Bebop,
+    arXiv:2606.12370). We log the ``sampling_*`` analogues of the greedy metrics: the
+    per-depth mean acceptance and an estimated acceptance length that runs the same
+    cumulative-product chain on ``alpha`` instead of the hard argmax indicator, i.e.
+    ``E[L] = 1 + sum_j prod_{i<=j} alpha_i``. These extra sums ride the same all-reduce;
+    ``alpha_grid`` presence is a function of ``loss_type`` so it is identical across SP
+    ranks and the packed vector stays aligned.
     """
+    has_sampling = alpha_grid is not None
     with torch.no_grad():
         # Greedy acceptance length over anchors whose depth-0 step is supervised.
         accept_terms = torch.cumprod(correct_grid * valid_grid, dim=1)  # (T, K)
@@ -454,13 +495,22 @@ def _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group=Non
         anchor_mask = valid_grid[:, 0]
         acc_num = (accept_len * anchor_mask).sum()
         acc_den = anchor_mask.sum()
-        packed_t = torch.cat([step_stats.reshape(-1), torch.stack([acc_num, acc_den])])
+        tail = [step_stats.reshape(-1), torch.stack([acc_num, acc_den])]
+        if has_sampling:
+            # Expected acceptance length under rejection sampling: replace the hard
+            # correctness indicator with alpha in the same cumulative-product chain.
+            sampling_terms = torch.cumprod(alpha_grid * valid_grid, dim=1)  # (T, K)
+            sampling_len = 1.0 + sampling_terms.sum(dim=1)
+            s_acc_num = (sampling_len * anchor_mask).sum()
+            alpha_sums = (alpha_grid * valid_grid).sum(dim=0)  # (K,) per-depth sum of alpha
+            tail.append(torch.cat([alpha_sums, s_acc_num.reshape(1)]))
+        packed_t = torch.cat(tail)
         if sp_group is not None:
             dist.all_reduce(packed_t, op=dist.ReduceOp.SUM, group=sp_group)
         packed = packed_t.tolist()
 
     stats = packed[: num_steps * 4]
-    acc_num, acc_den = packed[-2], packed[-1]
+    acc_num, acc_den = packed[num_steps * 4], packed[num_steps * 4 + 1]
     total_loss = sum(stats[d * 4 + 0] for d in range(num_steps))
     total_ce = sum(stats[d * 4 + 1] for d in range(num_steps))
     total_cnt = sum(stats[d * 4 + 3] for d in range(num_steps)) or 1.0
@@ -477,6 +527,17 @@ def _build_metrics(step_stats, correct_grid, valid_grid, num_steps, sp_group=Non
         cnt = stats[d * 4 + 3] or 1.0
         metrics[f"mtp/acc_next_{d + 2}"] = stats[d * 4 + 2] / cnt
         metrics[f"mtp/loss_next_{d + 2}"] = stats[d * 4 + 0] / cnt
+
+    if has_sampling:
+        base = num_steps * 4 + 2
+        alpha_sums = packed[base : base + num_steps]
+        s_acc_num = packed[base + num_steps]
+        # Depth-0 mean acceptance, mirroring ``mtp/accuracy``.
+        metrics["mtp/sampling_accuracy"] = alpha_sums[0] / cnt0
+        metrics["mtp/sampling_est_acceptance_length"] = s_acc_num / (acc_den or 1.0)
+        for d in range(num_steps):
+            cnt = stats[d * 4 + 3] or 1.0
+            metrics[f"mtp/sampling_acc_next_{d + 2}"] = alpha_sums[d] / cnt
     return metrics
 
 
@@ -495,11 +556,19 @@ def _compute_token_loss(
     loss_backend: str,
     loss_chunk_size: int,
 ):
-    """Per-token MTP loss + (argmax-correct, hard-CE) metrics on supervised rows.
+    """Per-token MTP loss + (argmax-correct, hard-CE, TV) metrics on supervised rows.
 
     Mirrors the DFlash helper: ``ce`` (without an explicit ``lm_head_weight``)
     keeps the simple ``logits_fn`` cross-entropy path; ``kl`` / ``tv`` distill the
     base next-token distribution read from ``target_final_hidden``.
+
+    Returns ``(loss_per_token, pred_correct, ce_per_token, tv_per_token)``. The last
+    entry is the (detached) per-token total-variation distance ``d_TV(p, q)`` between
+    the base (teacher ``p``) and draft (student ``q``) next-token distributions, whose
+    complement ``1 - d_TV`` is the rejection-sampling per-step acceptance rate (Bebop,
+    arXiv:2606.12370). It is emitted for every loss type (``ce`` / ``kl`` / ``tv`` /
+    ``e2e_tv``) reusing the loss's own vocab sweep, and is ``None`` only on the legacy
+    ``logits_fn`` CE path or when no teacher (``target_final_hidden``) is available.
     """
     from ..draft_loss import compute_token_loss_with_metrics
 
@@ -509,23 +578,28 @@ def _compute_token_loss(
         with torch.no_grad():
             pred_correct = kept_logits.argmax(dim=-1) == kept_targets
             ce_per_token = loss_per_token.detach()
-        return loss_per_token, pred_correct, ce_per_token
+        return loss_per_token, pred_correct, ce_per_token, None
 
     if lm_head_weight is None:
         raise ValueError(f"mtp loss_type={loss_type!r} requires lm_head_weight to be provided.")
 
+    # Teacher next-token distribution (base final hidden at position p-1). Needed by
+    # kl / tv / e2e_tv for the loss, and by the rejection-sampling TV metric for EVERY
+    # loss type (incl. ce), so build it whenever the base final hidden is available.
     teacher_hidden = None
-    if loss_type in ("kl", "tv", "e2e_tv"):
-        if target_final_hidden is None:
-            raise ValueError(f"mtp loss_type={loss_type!r} requires target_final_hidden (base hidden states).")
+    if target_final_hidden is not None:
         teacher_idx = (kept_label_indices - 1).clamp(min=0)
         teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
+    if loss_type in ("kl", "tv", "e2e_tv") and teacher_hidden is None:
+        raise ValueError(f"mtp loss_type={loss_type!r} requires target_final_hidden (base hidden states).")
 
     per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
-    # Fused loss + (argmax-correct, hard-CE) metrics: for the triton backend the
+    # Fused loss + (argmax-correct, hard-CE, TV) metrics: for the triton backend the
     # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
-    # projection (the old separate ``student_argmax_and_ce`` pass).
-    loss_per_token, pred_correct, ce_per_token = compute_token_loss_with_metrics(
+    # projection (the old separate ``student_argmax_and_ce`` pass). ``compute_tv`` emits
+    # the per-token TV distance d_TV(p, q) reusing that sweep -- for tv / e2e_tv it *is*
+    # the loss, for kl it reuses the teacher probs, for ce it adds only a teacher load.
+    loss_per_token, pred_correct, ce_per_token, tv_per_token = compute_token_loss_with_metrics(
         per_token_loss_type,
         kept_hidden,
         lm_head_weight,
@@ -537,5 +611,6 @@ def _compute_token_loss(
         kl_direction=kl_direction,
         chunk_size=loss_chunk_size,
         backend=loss_backend,
+        compute_tv=True,
     )
-    return loss_per_token, pred_correct, ce_per_token
+    return loss_per_token, pred_correct, ce_per_token, tv_per_token

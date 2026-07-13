@@ -433,6 +433,7 @@ actor_rollout_ref:
       init_from_scratch: false
       loss_type: ce
       kl_direction: forward
+      e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
       loss_backend: chunked
@@ -466,6 +467,7 @@ actor_rollout_ref:
       freeze_base: false
       loss_type: ce
       kl_direction: forward
+      e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
       loss_backend: chunked
@@ -700,6 +702,7 @@ critic:
       init_from_scratch: false
       loss_type: ce
       kl_direction: forward
+      e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
       loss_backend: chunked
@@ -733,6 +736,7 @@ critic:
       freeze_base: false
       loss_type: ce
       kl_direction: forward
+      e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
       loss_backend: chunked

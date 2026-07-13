@@ -93,6 +93,17 @@ class DFlashConfig(BaseConfig):
         kl_direction: ``"forward"`` (``KL(p_t||p_s)``, mode-covering, default) or
             ``"reverse"`` (``KL(p_s||p_t)``, mode-seeking). Used only for
             ``loss_type="kl"``.
+        e2e_tv_reduce_granularity: how the ``loss_type="e2e_tv"`` numerator is
+            normalized (ignored by ``ce`` / ``kl`` / ``tv``, which always reduce
+            per token). ``"block"`` (default) reduces the per-block e2e loss as a
+            mean over draft blocks -- every block is one drafting opportunity at
+            inference, so this matches the deployment metric (mean accepted length
+            per draft attempt). ``"token"`` weights each block by its contiguous
+            valid-step count ``gamma`` (a no-grad constant), which is exactly a mean
+            over every valid step-prefix of ``1 - prod_{i<=j}(1 - d_TV_i)``; this
+            aligns e2e_tv's per-step gradient weighting with the per-token
+            ``ce`` / ``kl`` / ``tv`` losses (useful for apples-to-apples loss-variant
+            comparisons and steadier normalization under variable block counts).
         loss_temperature / loss_teacher_temperature: student / teacher softmax
             temperatures for the distillation losses.
         loss_backend: ``"chunked"`` (default, memory-efficient autograd), ``"torch"``
@@ -129,6 +140,7 @@ class DFlashConfig(BaseConfig):
 
     loss_type: str = "ce"
     kl_direction: str = "forward"
+    e2e_tv_reduce_granularity: str = "block"
     loss_temperature: float = 1.0
     loss_teacher_temperature: float = 1.0
     loss_backend: str = "chunked"
@@ -157,6 +169,11 @@ class DFlashConfig(BaseConfig):
             raise ValueError(f"dflash.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
         if self.kl_direction not in ("forward", "reverse"):
             raise ValueError(f"dflash.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
+        if self.e2e_tv_reduce_granularity not in ("block", "token"):
+            raise ValueError(
+                "dflash.e2e_tv_reduce_granularity must be 'block' or 'token', "
+                f"got {self.e2e_tv_reduce_granularity!r}"
+            )
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(
                 f"dflash.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"
@@ -216,6 +233,12 @@ class MtpConfig(BaseConfig):
             distances into the acceptance-length objective; only meaningful when
             ``num_speculative_tokens > 1`` so more than one token is drafted).
         kl_direction: ``"forward"`` / ``"reverse"`` for ``loss_type="kl"``.
+        e2e_tv_reduce_granularity: ``"block"`` (default, mean over draft blocks --
+            matches the per-draft-attempt deployment metric) or ``"token"`` (weight
+            each anchor block by its valid-step count ``gamma``, i.e. a mean over
+            every valid step-prefix of ``1 - prod_{i<=j}(1 - d_TV_i)``, aligning
+            e2e_tv's per-step gradient weighting with the per-token ``ce`` / ``kl`` /
+            ``tv`` losses). Ignored unless ``loss_type="e2e_tv"``.
         loss_temperature / loss_teacher_temperature: student / teacher softmax
             temperatures for the distillation losses.
         loss_backend: ``"chunked"`` (default) / ``"torch"`` / ``"triton"``.
@@ -263,6 +286,7 @@ class MtpConfig(BaseConfig):
     # Draft-supervision loss (unified with DFlash).
     loss_type: str = "ce"
     kl_direction: str = "forward"
+    e2e_tv_reduce_granularity: str = "block"
     loss_temperature: float = 1.0
     loss_teacher_temperature: float = 1.0
     loss_backend: str = "chunked"
@@ -295,6 +319,11 @@ class MtpConfig(BaseConfig):
             raise ValueError(f"mtp.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
         if self.kl_direction not in ("forward", "reverse"):
             raise ValueError(f"mtp.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
+        if self.e2e_tv_reduce_granularity not in ("block", "token"):
+            raise ValueError(
+                "mtp.e2e_tv_reduce_granularity must be 'block' or 'token', "
+                f"got {self.e2e_tv_reduce_granularity!r}"
+            )
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(
                 f"mtp.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"

@@ -436,16 +436,81 @@ def test_with_metrics_cpu_matches_separate_calls(backend, loss_type):
     s_h2 = s_h.detach().clone().requires_grad_(True)
     s_w2 = s_w.detach().clone().requires_grad_(True)
     kw2 = dict(kw, backend=backend)
-    loss, correct, ce = compute_token_loss_with_metrics(loss_type, s_h2, s_w2, **kw2)
+    loss, correct, ce, tv = compute_token_loss_with_metrics(loss_type, s_h2, s_w2, **kw2)
 
     torch.testing.assert_close(loss, loss_ref)
     assert torch.equal(correct, correct_ref)
     torch.testing.assert_close(ce, ce_ref)
+    # No TV requested -> tv is None; the loss/metrics are unchanged.
+    assert tv is None
     # Metrics carry no gradient; the loss still backprops to the student tensors.
     assert correct.dtype == torch.bool and not correct.requires_grad and not ce.requires_grad
     dh, dw = torch.autograd.grad((loss * g).sum(), (s_h2, s_w2))
     torch.testing.assert_close(dh, dh_ref)
     torch.testing.assert_close(dw, dw_ref)
+
+
+@pytest.mark.parametrize("backend", ["torch", "chunked"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv"])
+def test_with_metrics_tv_cpu_matches_reference(backend, loss_type):
+    """The rejection-sampling TV metric (``compute_tv=True``) equals the closed-form
+    ``tv_reference`` for EVERY loss type on the CPU fallback -- including ``ce``, whose
+    loss has no teacher term but whose acceptance metric still uses the teacher. The
+    metric is grad-free and does not change the loss value or its gradients."""
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs("cpu", seed=41)
+    tv_ref = tv_reference(s_h, s_w, t_h, t_w)
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
+        loss_type, s_h2, s_w2, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w,
+        backend=backend, chunk_size=8, compute_tv=True,
+    )
+    assert tv is not None and not tv.requires_grad
+    torch.testing.assert_close(tv, tv_ref, atol=1e-5, rtol=1e-4)
+    # Loss unchanged vs. the plain dispatch, and still differentiable.
+    loss_ref = compute_token_loss(
+        loss_type, s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend=backend, chunk_size=8
+    )
+    torch.testing.assert_close(loss, loss_ref)
+    loss.sum().backward()
+    assert s_h2.grad is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("loss_type", ["ce", "kl_forward", "kl_reverse", "tv"])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_with_metrics_tv_triton_matches_reference(loss_type, temperature):
+    """The fused triton kernel folds the per-token TV metric into its loss vocab sweep
+    for every mode: it matches ``tv_reference`` (at the loss temperatures) and leaves the
+    loss / gradients untouched. Covers CE (teacher only loaded for the metric), forward /
+    reverse KL (teacher reused from the loss), and TV (reused from the loss value)."""
+    device = "cuda"
+    s_h, s_w, t_h, t_w, target_ids = _make_inputs(device, seed=43)
+    tv_ref = tv_reference(s_h, s_w, t_h, t_w, temperature, 1.0)
+
+    if loss_type == "ce":
+        lt, direction, loss_ref = "ce", "forward", ce_reference(s_h, s_w, target_ids, temperature)
+    elif loss_type.startswith("kl"):
+        lt, direction = "kl", loss_type.split("_")[1]
+        loss_ref = kl_reference(s_h, s_w, t_h, t_w, direction, temperature, 1.0)
+    else:
+        lt, direction, loss_ref = "tv", "forward", tv_reference(s_h, s_w, t_h, t_w, temperature, 1.0)
+    g = torch.randn_like(loss_ref)
+    dh_ref, dw_ref = torch.autograd.grad((loss_ref * g).sum(), (s_h, s_w))
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
+        lt, s_h2, s_w2, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w,
+        temperature=temperature, kl_direction=direction, backend="triton", chunk_size=16, compute_tv=True,
+    )
+    assert tv is not None and not tv.requires_grad
+    torch.testing.assert_close(tv, tv_ref, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-3)
+    dh, dw = torch.autograd.grad((loss * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh, dh_ref, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(dw, dw_ref, atol=1e-3, rtol=1e-2)
 
 
 def test_with_metrics_validation_and_empty():
@@ -456,13 +521,20 @@ def test_with_metrics_validation_and_empty():
         compute_token_loss_with_metrics("kl", s_h, s_w, target_ids=target_ids)  # missing teacher
     with pytest.raises(ValueError):
         compute_token_loss_with_metrics("bogus", s_h, s_w, target_ids=target_ids)
-    # Empty supervised set returns aligned empty (loss, correct, ce).
+    # Empty supervised set returns aligned empty (loss, correct, ce, tv).
     empty_h = torch.zeros(0, H, requires_grad=True)
-    loss, correct, ce = compute_token_loss_with_metrics(
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
         "tv", empty_h, s_w, target_ids=torch.zeros(0, dtype=torch.long), teacher_hidden=torch.zeros(0, H), teacher_weight=s_w
     )
     assert loss.shape == (0,) and correct.shape == (0,) and ce.shape == (0,)
     assert correct.dtype == torch.bool
+    assert tv is None
+    # With compute_tv the empty TV is aligned-empty too.
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
+        "tv", empty_h, s_w, target_ids=torch.zeros(0, dtype=torch.long), teacher_hidden=torch.zeros(0, H),
+        teacher_weight=s_w, compute_tv=True,
+    )
+    assert tv is not None and tv.shape == (0,)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
@@ -496,12 +568,14 @@ def test_with_metrics_triton_fused(loss_type, temperature):
     kw = dict(target_ids=target_ids, temperature=temperature, backend="triton", chunk_size=16)
     if lt != "ce":
         kw.update(teacher_hidden=t_h, teacher_weight=t_w, kl_direction=direction)
-    loss, correct, ce = compute_token_loss_with_metrics(lt, s_h2, s_w2, **kw)
+    loss, correct, ce, tv = compute_token_loss_with_metrics(lt, s_h2, s_w2, **kw)
 
     torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-3)
     torch.testing.assert_close(ce, ce_ref, atol=1e-4, rtol=1e-3)
     assert torch.equal(correct, correct_ref)
     assert not correct.requires_grad and not ce.requires_grad
+    # No TV requested here -> None; adding metrics must not change loss/grad.
+    assert tv is None
     dh, dw = torch.autograd.grad((loss * g).sum(), (s_h2, s_w2))
     torch.testing.assert_close(dh, dh_ref, atol=1e-3, rtol=1e-2)
     torch.testing.assert_close(dw, dw_ref, atol=1e-3, rtol=1e-2)
@@ -524,12 +598,13 @@ def test_with_metrics_triton_large_vocab(big_v):
     ce_ref = F.cross_entropy(dense, target_ids, reduction="none")
     correct_ref = dense.argmax(-1) == target_ids
 
-    loss, correct, ce = compute_token_loss_with_metrics(
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
         "tv", s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend="triton", chunk_size=16
     )
     torch.testing.assert_close(loss, tv_reference(s_h, s_w, t_h, t_w), atol=1e-4, rtol=1e-3)
     torch.testing.assert_close(ce, ce_ref, atol=1e-4, rtol=1e-3)
     assert torch.equal(correct, correct_ref)
+    assert tv is None  # compute_tv not requested
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
@@ -539,19 +614,21 @@ def test_with_metrics_triton_teacher_no_grad():
     s_h, s_w, t_h, t_w, target_ids = _make_inputs(device, seed=31)
     t_h = t_h.clone().requires_grad_(True)
     t_w = t_w.clone().requires_grad_(True)
-    loss, correct, ce = compute_token_loss_with_metrics(
-        "kl", s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend="triton"
+    loss, correct, ce, tv = compute_token_loss_with_metrics(
+        "kl", s_h, s_w, target_ids=target_ids, teacher_hidden=t_h, teacher_weight=t_w, backend="triton", compute_tv=True
     )
     loss.sum().backward()
     assert t_h.grad is None and t_w.grad is None
     assert s_h.grad is not None
+    assert tv is not None and not tv.requires_grad
 
 
 @pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
 def test_drafter_helpers_route_through_fused_metrics(loss_type):
     """Both drafter ``_compute_token_loss`` helpers (MTP + DFlash) return the fused
-    (loss, correct, ce). ``e2e_tv`` is mapped to per-token ``tv`` internally, so it
-    must match the ``tv`` loss; the metrics always match ``student_argmax_and_ce``."""
+    (loss, correct, ce, tv). ``e2e_tv`` is mapped to per-token ``tv`` internally, so it
+    must match the ``tv`` loss; the metrics always match ``student_argmax_and_ce``. The
+    returned per-token TV (for tv / e2e_tv) is the loss itself, and ``None`` otherwise."""
     from verl.models.transformers.dflash.online import _compute_token_loss as dflash_ctl
     from verl.models.transformers.mtp.online import _compute_token_loss as mtp_ctl
 
@@ -575,7 +652,7 @@ def test_drafter_helpers_route_through_fused_metrics(loss_type):
 
     for ctl in (mtp_ctl, dflash_ctl):
         x = kept_hidden.detach().clone().requires_grad_(True)
-        loss, correct, ce = ctl(
+        loss, correct, ce, tv = ctl(
             loss_type=loss_type,
             kept_hidden=x,
             kept_targets=kept_targets,
@@ -594,6 +671,12 @@ def test_drafter_helpers_route_through_fused_metrics(loss_type):
         torch.testing.assert_close(loss, ref_loss)
         assert torch.equal(correct, c_ref)
         torch.testing.assert_close(ce, ce_ref)
+        # A teacher (target_final_hidden) is available, so the per-token TV distance is
+        # emitted for EVERY loss type (ce / kl / tv / e2e_tv) and is grad-free. For tv /
+        # e2e_tv it equals the loss; for all types it matches the TV reference.
+        assert tv is not None and not tv.requires_grad
+        tv_ref = tv_loss(kept_hidden, s_w, th, s_w, chunk_size=8, backend="chunked").detach()
+        torch.testing.assert_close(tv, tv_ref, atol=1e-5, rtol=1e-4)
         # Gradient still flows to the student hidden through the fused loss.
         loss.sum().backward()
         assert x.grad is not None

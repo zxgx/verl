@@ -4,14 +4,19 @@ set -xeuo pipefail
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
-usp_size=${usp_size:-8}
-ep_size=${ep_size:-8}
-nnodes=${nnodes:-4}
 
+usp_size=${usp_size:-2}
+ep_size=${ep_size:-8}
+nnodes=${nnodes:-1}
+
+seqlen_bucket_size=${seqlen_bucket_size:-4096}
+total_training_steps=${total_training_steps:-10}
 backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
 exp_name=qwen3_5_35b_a3b_baseline
+# default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
+default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -39,8 +44,8 @@ test_files=$data_path/test.parquet
 
 actor_model_path=$model_path
 
-max_prompt_length=$((1024 * 1))
-max_response_length=$((1024 * 2))
+max_prompt_length=$((1024 * 2))
+max_response_length=$((1024 * 8))
 
 train_batch_size=128
 ppo_mini_batch_size=32
@@ -51,7 +56,7 @@ use_remove_padding=True
 use_dynamic_bsz=False
 
 # ===================================== Training =====================================
-actor_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 8))
+actor_max_token_len_per_gpu=$((1024 * 30))
 ppo_micro_batch_size_per_gpu=1
 
 # VeOmni config
@@ -61,8 +66,14 @@ ACTOR_VEOMNI_CONFIG="
     actor_rollout_ref.actor.veomni.enable_full_shard=True \
     actor_rollout_ref.actor.veomni.ulysses_parallel_size=$usp_size \
     actor_rollout_ref.actor.veomni.expert_parallel_size=$ep_size \
+    actor_rollout_ref.actor.veomni.seqlen_bucket_size=$seqlen_bucket_size \
     actor_rollout_ref.actor.veomni.attn_implementation=flash_attention_2 \
-    actor_rollout_ref.actor.veomni.moe_implementation=fused_triton"
+    actor_rollout_ref.actor.veomni.moe_implementation=fused_triton \
+    actor_rollout_ref.actor.veomni.rms_norm_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.swiglu_mlp_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.load_balancing_loss_implementation=triton"
 # ---- end user-adjustable ----
 
 # ---- no user adjustment needed below ----
@@ -87,9 +98,9 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=8
+infer_tp=4
 infer_dp=1
-infer_ep=8
+infer_ep=4
 gpu_memory_utilization=0.6
 
 ROLLOUT_CONFIG="
@@ -133,6 +144,7 @@ TRAINER=(
     trainer.logger=['console','wandb']
     trainer.project_name=$project_name
     trainer.experiment_name=$exp_name
+    trainer.default_local_dir=$default_local_dir
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
@@ -140,7 +152,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=100
+    trainer.total_training_steps=$total_training_steps
 )
 
 EXTRA=(

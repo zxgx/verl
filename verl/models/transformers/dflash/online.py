@@ -291,6 +291,7 @@ def dflash_train_forward(
     lm_head_weight: Optional[torch.Tensor] = None,
     target_final_hidden: Optional[torch.Tensor] = None,
     kl_direction: str = "forward",
+    e2e_tv_reduce_granularity: str = "block",
     loss_temperature: float = 1.0,
     loss_teacher_temperature: float = 1.0,
     loss_backend: str = "chunked",
@@ -345,6 +346,9 @@ def dflash_train_forward(
         kl_direction / loss_temperature / loss_teacher_temperature / loss_backend /
             loss_chunk_size: distillation-loss hyper-parameters forwarded to
             ``compute_token_loss``.
+        e2e_tv_reduce_granularity: ``"block"`` (default) or ``"token"`` outer
+            normalization for ``loss_type="e2e_tv"`` (see ``_aggregate_e2e_tv``);
+            ignored by the per-token ``ce`` / ``kl`` / ``tv`` losses.
 
     Returns:
         ``(loss, metrics)``. ``loss`` is a scalar tensor; ``metrics`` is a dict of
@@ -453,7 +457,7 @@ def dflash_train_forward(
         kept_hidden = flat_hidden.index_select(0, keep_idx)  # (M, H) gradient-bearing
         kept_targets = flat_targets.index_select(0, keep_idx)
         kept_weight = flat_weight.index_select(0, keep_idx)
-        loss_per_token, pred_correct, ce_per_token = _compute_token_loss(
+        loss_per_token, pred_correct, ce_per_token, tv_per_token = _compute_token_loss(
             loss_type=loss_type,
             kept_hidden=kept_hidden,
             kept_targets=kept_targets,
@@ -476,6 +480,7 @@ def dflash_train_forward(
                 keep_idx=keep_idx,
                 n_own=anchor_abs.shape[0],
                 block_size=block_size,
+                granularity=e2e_tv_reduce_granularity,
             )
         else:
             numerator = (loss_per_token * kept_weight).sum()
@@ -487,6 +492,7 @@ def dflash_train_forward(
         loss_per_token = flat_hidden.new_zeros(0)
         ce_per_token = flat_hidden.new_zeros(0)
         pred_correct = torch.zeros(0, dtype=torch.bool, device=device)
+        tv_per_token = flat_hidden.new_zeros(0)
 
     # Global denominator (sum of weights over ALL blocks) for SP correctness.
     if partition_mode and sp_group is not None:
@@ -503,25 +509,36 @@ def dflash_train_forward(
         pred_correct=pred_correct,
         loss_per_token=loss_per_token,
         ce_per_token=ce_per_token,
+        tv_per_token=tv_per_token,
         n_own=anchor_abs.shape[0],
         keep=keep,
         block_size=block_size,
         sp_group=sp_group,
         partition_mode=partition_mode,
+        has_sampling=(lm_head_weight is not None and target_final_hidden is not None),
     )
     return loss, metrics
 
 
-def _aggregate_e2e_tv(*, tv_per_token, keep_idx, n_own, block_size):
+def _aggregate_e2e_tv(*, tv_per_token, keep_idx, n_own, block_size, granularity="block"):
     """Compose per-step TV distances into the per-block e2e multi-step TV loss.
 
     Scatters the kept (supervised) per-step TV distances back onto a dense
     ``(n_own, block_size - 1)`` block grid (step ``k`` -> column ``k - 1``; the
     anchor ``k == 0`` is excluded), marks the supervised slots valid, and applies
     Eq. 13 per block via :func:`draft_loss.e2e_multi_step_tv`. Returns the
-    ``(numerator, weight_sum)`` pair where ``numerator`` is the summed per-block
-    e2e loss and ``weight_sum`` is the count of blocks with >= 1 valid step, so
-    the existing SP / FSDP normalization reduces it to a mean over blocks.
+    ``(numerator, weight_sum)`` pair consumed by the existing SP / FSDP
+    normalization (``loss = scale * numerator / global_weight_sum``).
+
+    ``granularity`` controls that normalization:
+
+    * ``"block"`` (default): ``numerator`` sums the per-block e2e loss and
+      ``weight_sum`` is the count of blocks with >= 1 valid step, so the loss is a
+      mean over draft blocks (every block weighted equally).
+    * ``"token"``: each block is weighted by its contiguous valid-step count
+      ``gamma`` (a no-grad constant). Since ``gamma * L_block = sum_j (1 -
+      prod_{i<=j} alpha_i)``, this is exactly a mean over every valid step-prefix,
+      matching the per-token reduction of the ``ce`` / ``kl`` / ``tv`` losses.
     """
     from ..draft_loss import e2e_multi_step_tv
 
@@ -537,7 +554,14 @@ def _aggregate_e2e_tv(*, tv_per_token, keep_idx, n_own, block_size):
     )
     e2e, gamma = e2e_multi_step_tv(tv_grid, valid_grid)
     block_has = (gamma > 0).to(e2e.dtype)
-    return (e2e * block_has).sum(), block_has.sum()
+    if granularity == "token":
+        # Weight each block by its valid-step count (detached: gamma is a count,
+        # not a differentiable quantity). gamma * e2e = gamma - acc_len, so the
+        # gradient reduces to -d(acc_len) and the reduction is a per-step mean.
+        weight = gamma.detach() * block_has
+    else:
+        weight = block_has
+    return (e2e * weight).sum(), weight.sum()
 
 
 def _compute_token_loss(
@@ -555,7 +579,7 @@ def _compute_token_loss(
     loss_backend: str,
     loss_chunk_size: int,
 ):
-    """Per-token draft loss + (argmax-correct, hard-CE) metrics on supervised rows.
+    """Per-token draft loss + (argmax-correct, hard-CE, TV) metrics on supervised rows.
 
     ``loss_type="ce"`` keeps the legacy ``logits_fn`` cross-entropy path bit-for-bit
     when ``lm_head_weight`` is not supplied (so existing callers / tests are
@@ -563,6 +587,15 @@ def _compute_token_loss(
     ``kl`` / ``tv`` the teacher next-token distribution at predicted position ``p``
     is read from ``target_final_hidden[p - 1]`` (the base final hidden that the
     shared ``lm_head`` turns into the teacher logits).
+
+    Returns ``(loss_per_token, pred_correct, ce_per_token, tv_per_token)``. The last
+    entry is the (detached) per-token total-variation distance ``d_TV(p, q)`` between
+    the base (teacher ``p``) and draft (student ``q``) next-token distributions -- the
+    quantity that gives the rejection-sampling per-step acceptance rate
+    ``alpha = 1 - d_TV`` (Bebop, arXiv:2606.12370). It is emitted for every loss type
+    (``ce`` / ``kl`` / ``tv`` / ``e2e_tv``) reusing the loss's own vocab sweep, and is
+    ``None`` only on the legacy ``logits_fn`` CE path (no shared ``lm_head``) or when no
+    teacher (``target_final_hidden``) is available.
     """
     from ..draft_loss import compute_token_loss_with_metrics
 
@@ -573,26 +606,30 @@ def _compute_token_loss(
         with torch.no_grad():
             pred_correct = kept_logits.argmax(dim=-1) == kept_targets
             ce_per_token = loss_per_token.detach()
-        return loss_per_token, pred_correct, ce_per_token
+        return loss_per_token, pred_correct, ce_per_token, None
 
     if lm_head_weight is None:
         raise ValueError(f"DFlash loss_type={loss_type!r} requires lm_head_weight to be provided.")
 
+    # Teacher next-token distribution (base final hidden at position p-1). Needed by
+    # kl / tv / e2e_tv for the loss, and by the rejection-sampling TV metric for EVERY
+    # loss type (incl. ce), so build it whenever the base final hidden is available.
     teacher_hidden = None
-    if loss_type in ("kl", "tv", "e2e_tv"):
-        if target_final_hidden is None:
-            raise ValueError(f"DFlash loss_type={loss_type!r} requires target_final_hidden (base final hidden states).")
-        # Teacher for predicting absolute position p is the base next-token dist at p-1.
+    if target_final_hidden is not None:
         teacher_idx = (kept_label_indices - 1).clamp(min=0)
         teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
+    if loss_type in ("kl", "tv", "e2e_tv") and teacher_hidden is None:
+        raise ValueError(f"DFlash loss_type={loss_type!r} requires target_final_hidden (base final hidden states).")
 
     # e2e_tv supervises per-step TV; the multi-step block composition (Eq. 13) is
     # applied by the caller. Here we just produce the per-position TV distances.
     per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
-    # Fused loss + (argmax-correct, hard-CE) metrics: for the triton backend the
+    # Fused loss + (argmax-correct, hard-CE, TV) metrics: for the triton backend the
     # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
-    # projection (the old separate ``student_argmax_and_ce`` pass).
-    loss_per_token, pred_correct, ce_per_token = compute_token_loss_with_metrics(
+    # projection (the old separate ``student_argmax_and_ce`` pass). ``compute_tv`` emits
+    # the per-token TV distance d_TV(p, q) reusing that sweep -- for tv / e2e_tv it *is*
+    # the loss, for kl it reuses the teacher probs, for ce it adds only a teacher load.
+    loss_per_token, pred_correct, ce_per_token, tv_per_token = compute_token_loss_with_metrics(
         per_token_loss_type,
         kept_hidden,
         lm_head_weight,
@@ -604,8 +641,9 @@ def _compute_token_loss(
         kl_direction=kl_direction,
         chunk_size=loss_chunk_size,
         backend=loss_backend,
+        compute_tv=True,
     )
-    return loss_per_token, pred_correct, ce_per_token
+    return loss_per_token, pred_correct, ce_per_token, tv_per_token
 
 
 def _compute_metrics(
@@ -614,11 +652,13 @@ def _compute_metrics(
     pred_correct,
     loss_per_token,
     ce_per_token,
+    tv_per_token,
     n_own,
     keep,
     block_size,
     sp_group,
     partition_mode,
+    has_sampling,
 ):
     """Prediction metrics over the supervised (kept) rows, SP-reduced once.
 
@@ -629,6 +669,18 @@ def _compute_metrics(
     transfer. ``loss_per_token`` is the actual training objective (CE / KL / TV);
     ``ce_per_token`` is the hard-label cross-entropy logged as ``dflash/ce`` so the
     different loss types stay comparable.
+
+    When ``has_sampling`` (a teacher distribution is available, i.e. any loss type with
+    the shared ``lm_head`` + base final hidden), ``tv_per_token`` carries the per-token
+    TV distance computed alongside the loss. The rejection-sampling per-step acceptance
+    rate is ``alpha = 1 - d_TV(p, q)`` (Bebop, arXiv:2606.12370),
+    so we log its argmax-free analogues alongside the greedy metrics: ``sampling_*``
+    replaces the hard ``argmax == target`` indicator with the expected acceptance
+    ``alpha``. The estimated acceptance length uses the same cumulative-product chain
+    as the greedy one, giving ``E[L] = 1 + sum_j prod_{i<=j} alpha_i``. All of this is
+    no-grad and rides the single existing all-reduce (``has_sampling`` depends only on
+    the run config -- shared lm_head + teacher availability -- hence identical across SP
+    ranks, so the packed vector stays aligned).
     """
     device = keep.device
     with torch.no_grad():
@@ -646,7 +698,22 @@ def _compute_metrics(
         block_valid = keep.float()
         acc = torch.stack([((1.0 + accepted) * block_valid).sum(), block_valid.sum()])
 
-        stats = torch.cat([pos_correct, pos_loss, pos_ce, pos_eval, acc])
+        parts = [pos_correct, pos_loss, pos_ce, pos_eval, acc]
+        if has_sampling:
+            # Rejection-sampling per-step acceptance alpha = 1 - d_TV(p, q), reusing
+            # the TV distances the tv / e2e_tv loss already produced (no extra sweep).
+            if tv_per_token is None or tv_per_token.numel() != correct_f.numel():
+                alpha = torch.zeros_like(correct_f)
+            else:
+                alpha = (1.0 - tv_per_token.float()).clamp_(0.0, 1.0)
+            pos_alpha = torch.zeros(block_size, device=device).scatter_add_(0, pos, alpha)
+            dense_alpha = torch.zeros(n_own * block_size, device=device).index_copy_(0, keep_idx, alpha)
+            dense_alpha = dense_alpha.view(n_own, block_size)
+            s_accepted = torch.cumprod(dense_alpha[:, 1:], dim=-1).sum(dim=-1)
+            s_acc = ((1.0 + s_accepted) * block_valid).sum().reshape(1)
+            parts.extend([pos_alpha, s_acc])
+
+        stats = torch.cat(parts)
         if partition_mode and sp_group is not None:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=sp_group)
         stats = stats.tolist()
@@ -655,7 +722,7 @@ def _compute_metrics(
     pl = stats[block_size : 2 * block_size]
     pce = stats[2 * block_size : 3 * block_size]
     pe = stats[3 * block_size : 4 * block_size]
-    acc_num, acc_den = stats[-2], stats[-1]
+    acc_num, acc_den = stats[4 * block_size], stats[4 * block_size + 1]
     total_eval = sum(pe) or 1.0
     metrics = {
         "dflash/accuracy": sum(pc) / total_eval,
@@ -668,4 +735,14 @@ def _compute_metrics(
         dk = pe[k] or 1.0
         metrics[f"dflash/acc_next_{k + 1}"] = pc[k] / dk
         metrics[f"dflash/loss_next_{k + 1}"] = pl[k] / dk
+
+    if has_sampling:
+        base = 4 * block_size + 2
+        pa = stats[base : base + block_size]
+        s_acc_num = stats[base + block_size]
+        metrics["dflash/sampling_accuracy"] = sum(pa) / total_eval
+        metrics["dflash/sampling_est_acceptance_length"] = s_acc_num / (acc_den or 1.0)
+        for k in range(1, block_size):
+            dk = pe[k] or 1.0
+            metrics[f"dflash/sampling_acc_next_{k + 1}"] = pa[k] / dk
     return metrics

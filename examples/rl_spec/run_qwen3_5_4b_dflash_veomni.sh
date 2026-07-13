@@ -6,12 +6,17 @@ data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
 dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B-DFlash}
 usp_size=${usp_size:-2}
+ep_size=${ep_size:-1}
 nnodes=${nnodes:-1}
 
+seqlen_bucket_size=${seqlen_bucket_size:-4096}
+total_training_steps=${total_training_steps:-10}
 backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
 exp_name=qwen3_5_4b_dflash_debug
+# default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
+default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -38,6 +43,7 @@ dflash_train=${dflash_train:-True}
 dflash_block_size=${dflash_block_size:-16}
 dflash_num_anchors=${dflash_num_anchors:-512}
 dflash_lr=${dflash_lr:-6e-4}
+dflash_weight_decay=${dflash_weight_decay:-0.01}
 dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
 dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
@@ -63,7 +69,7 @@ use_remove_padding=True
 use_dynamic_bsz=False
 
 # ===================================== Training =====================================
-actor_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 8))
+actor_max_token_len_per_gpu=$((1024 * 24))
 ppo_micro_batch_size_per_gpu=1
 
 # VeOmni config
@@ -72,8 +78,15 @@ ACTOR_VEOMNI_CONFIG="
     actor_rollout_ref.actor.veomni.optimizer_offload=True \
     actor_rollout_ref.actor.veomni.enable_full_shard=True \
     actor_rollout_ref.actor.veomni.ulysses_parallel_size=$usp_size \
-    actor_rollout_ref.actor.veomni.expert_parallel_size=1 \
-    actor_rollout_ref.actor.veomni.attn_implementation=flash_attention_2"
+    actor_rollout_ref.actor.veomni.expert_parallel_size=$ep_size \
+    actor_rollout_ref.actor.veomni.seqlen_bucket_size=$seqlen_bucket_size \
+    actor_rollout_ref.actor.veomni.attn_implementation=flash_attention_2 \
+    actor_rollout_ref.actor.veomni.moe_implementation=fused_triton \
+    actor_rollout_ref.actor.veomni.rms_norm_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.swiglu_mlp_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=liger_kernel \
+    actor_rollout_ref.actor.veomni.load_balancing_loss_implementation=triton"
 
 # DFlash config
 DFLASH_CONFIG="
@@ -84,6 +97,7 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.block_size=$dflash_block_size \
     actor_rollout_ref.model.dflash.num_anchors=$dflash_num_anchors \
     actor_rollout_ref.model.dflash.loss_decay_gamma=$dflash_loss_decay_gamma \
+    actor_rollout_ref.model.dflash.weight_decay=$dflash_weight_decay \
     actor_rollout_ref.model.dflash.lr=$dflash_lr \
     actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
     actor_rollout_ref.model.dflash.kl_direction=$dflash_kl_direction \
@@ -113,7 +127,7 @@ ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG $DFLASH_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-infer_tp=4
+infer_tp=2
 infer_dp=1
 infer_ep=1
 gpu_memory_utilization=0.6
@@ -165,6 +179,7 @@ TRAINER=(
     trainer.logger=['console','wandb']
     trainer.project_name=$project_name
     trainer.experiment_name=$exp_name
+    trainer.default_local_dir=$default_local_dir
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
@@ -172,7 +187,7 @@ TRAINER=(
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
-    trainer.total_training_steps=5
+    trainer.total_training_steps=$total_training_steps
 )
 
 EXTRA=(
