@@ -74,14 +74,24 @@ def build_draft_config(dflash_config: DFlashConfig) -> Qwen3Config:
     config.auto_map = {"AutoModel": "dflash.DFlashDraftModel"}
 
     # The DFlash attention is non-causal with a custom mask, which flash-attention
-    # cannot express. Use FlexAttention when available (avoids materializing the
-    # dense mask for many anchors), otherwise fall back to SDPA.
+    # cannot express as-is. Use FlexAttention when available (avoids materializing
+    # the dense mask for many anchors), otherwise fall back to SDPA.
     try:
         from torch.nn.attention.flex_attention import flex_attention  # noqa: F401
 
         config._attn_implementation = "flex_attention"
     except ImportError:
         config._attn_implementation = "sdpa"
+
+    # FlexAttention kernel backend ("triton" default, or "flash" for the FA4
+    # cute-dsl kernel). Read by ``Qwen3DFlashAttention`` in dflash_model.py.
+    config.flex_kernel_backend = dflash_config.flex_kernel_backend
+    if dflash_config.flex_kernel_backend == "flash" and config._attn_implementation != "flex_attention":
+        logger.warning(
+            "dflash.flex_kernel_backend='flash' requested but FlexAttention is unavailable; "
+            "the draft falls back to '%s' and ignores the flash kernel option.",
+            config._attn_implementation,
+        )
     return config
 
 

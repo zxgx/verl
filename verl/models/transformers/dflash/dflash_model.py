@@ -44,7 +44,6 @@ multi-layer hidden states.
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.qwen3.modeling_qwen3 import (
@@ -55,6 +54,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3RMSNorm,
     Qwen3RotaryEmbedding,
     eager_attention_forward,
+    repeat_kv,
     rotate_half,
 )
 
@@ -64,6 +64,43 @@ __all__ = [
     "build_target_layer_ids",
     "extract_context_feature",
 ]
+
+
+_COMPILED_FLEX_FLASH = None
+
+
+def _flex_flash_forward(query, key, value, block_mask, scaling):
+    """FlexAttention via the FlashAttention-4 (``BACKEND="FLASH"``) cute-dsl kernel.
+
+    Called instead of HF's ``flex_attention_forward`` on the flash path because HF
+    always returns the log-sum-exp, and the FA4 backward cannot differentiate
+    through it (``dLSE`` unsupported), which breaks training. We call
+    ``flex_attention`` directly with ``return_lse=False`` so no LSE ever enters the
+    autograd graph. Compilation is required -- ``BACKEND="FLASH"`` is an inductor
+    lowering. GQA is handled the same way as transformers' flex integration: use
+    ``enable_gqa`` when the query-head count is a power of two, else expand the kv
+    heads (the flex GQA path requires power-of-two head counts).
+
+    ``query``/``key``/``value`` are ``(B, H, S, D)``; returns ``(B, H, q_len, D)``.
+    """
+    global _COMPILED_FLEX_FLASH
+    if _COMPILED_FLEX_FLASH is None:
+        from functools import partial
+
+        from torch.nn.attention.flex_attention import flex_attention
+
+        _COMPILED_FLEX_FLASH = torch.compile(
+            partial(flex_attention, return_lse=False, kernel_options={"BACKEND": "FLASH"}),
+            dynamic=False,
+        )
+
+    num_q_heads, num_kv_heads = query.shape[1], key.shape[1]
+    enable_gqa = num_q_heads != num_kv_heads
+    if enable_gqa and (num_q_heads & (num_q_heads - 1)) != 0:
+        key = repeat_kv(key, num_q_heads // num_kv_heads)
+        value = repeat_kv(value, num_q_heads // num_kv_heads)
+        enable_gqa = False
+    return _COMPILED_FLEX_FLASH(query, key, value, block_mask=block_mask, enable_gqa=enable_gqa, scale=scaling)
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
@@ -148,21 +185,30 @@ class Qwen3DFlashAttention(nn.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        attn_fn = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
-
-        attn_output, _ = attn_fn(
-            self,
-            q,
-            k,
-            v,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
+        use_fa4_flex = (
+            self.config._attn_implementation == "flex_attention"
+            and getattr(self.config, "flex_kernel_backend", "triton") == "flash"
         )
+        if use_fa4_flex:
+            # FlashAttention-4 cute-dsl flex kernel (see _flex_flash_forward). Returns
+            # (B, H, q_len, D); transpose to (B, q_len, H, D) to match the HF path.
+            attn_output = _flex_flash_forward(q, k, v, attention_mask, self.scaling)
+            attn_output = attn_output.transpose(1, 2).contiguous()
+        else:
+            attn_fn = eager_attention_forward
+            if self.config._attn_implementation != "eager":
+                attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+            attn_output, _ = attn_fn(
+                self,
+                q,
+                k,
+                v,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
         attn_output = attn_output.reshape(bsz, q_len, -1)
         return self.o_proj(attn_output)
 

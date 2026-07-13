@@ -230,16 +230,35 @@ def create_dflash_sdpa_mask_packed(anchor_abs, sample_start, keep, total_nnz, bl
 
 
 def create_dflash_block_mask_packed(anchor_abs, sample_start, keep, total_nnz, block_size, device):
-    """FlexAttention BlockMask variant of :func:`create_dflash_sdpa_mask_packed`."""
+    """FlexAttention BlockMask variant of :func:`create_dflash_sdpa_mask_packed`.
+
+    The ``mask_mod`` avoids ``clamp`` / ``min`` / ``max``: the FA4
+    ``BACKEND="FLASH"`` CuTeDSL codegen does not implement ``minimum`` / ``maximum``
+    for the mask subgraph. Instead of clamping an out-of-range ``q_block_id`` (which
+    FlexAttention can evaluate in the query region rounded up to its 128-block size),
+    we pad the per-block index tensors so every ``q_idx`` maps to a valid block; the
+    padded blocks carry ``keep=False`` and contribute nothing. This is numerically
+    identical to the clamped / SDPA mask on the real query rows and works on both the
+    Triton and FA4 flex backends.
+    """
     n = anchor_abs.shape[0]
     q_len = n * block_size
     kv_len = total_nnz + q_len
 
+    # Pad the index tensors to cover FlexAttention's 128-rounded query length so
+    # ``q_idx // block_size`` is always in range without a clamp.
+    q_pad = ((q_len + 127) // 128) * 128
+    n_pad = (q_pad + block_size - 1) // block_size
+    pad = n_pad - n
+    if pad > 0:
+        anchor_abs = torch.cat([anchor_abs, anchor_abs.new_zeros(pad)])
+        sample_start = torch.cat([sample_start, sample_start.new_zeros(pad)])
+        keep = torch.cat([keep, keep.new_zeros(pad, dtype=torch.bool)])
+
     def dflash_mask_mod(b, h, q_idx, kv_idx):
         q_block_id = q_idx // block_size
-        safe = q_block_id.clamp(max=n - 1)
-        anchor_pos = anchor_abs[safe]
-        start_pos = sample_start[safe]
+        anchor_pos = anchor_abs[q_block_id]
+        start_pos = sample_start[q_block_id]
 
         is_context = kv_idx < total_nnz
         mask_context = is_context & (kv_idx >= start_pos) & (kv_idx < anchor_pos)
@@ -248,7 +267,7 @@ def create_dflash_block_mask_packed(anchor_abs, sample_start, keep, total_nnz, b
         kv_block_id = (kv_idx - total_nnz) // block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
 
-        is_valid = keep[safe]
+        is_valid = keep[q_block_id]
         return (mask_context | mask_draft) & is_valid
 
     return create_block_mask(dflash_mask_mod, B=1, H=None, Q_LEN=q_len, KV_LEN=kv_len, device=device)

@@ -146,6 +146,14 @@ class DFlashConfig(BaseConfig):
     loss_backend: str = "chunked"
     loss_chunk_size: int = 1024
 
+    # FlexAttention kernel backend for the draft's (non-causal, block-sparse)
+    # attention. Only applies when the draft runs on ``flex_attention``:
+    #   "triton" -- the default torch.compile Triton flex kernel (works anywhere).
+    #   "flash"  -- FlashAttention-4 cute-dsl kernel (torch flex BACKEND="FLASH").
+    #               Requires a recent ``flash_attn.cute`` (main, with
+    #               ``block_sparsity``) and a Hopper/Blackwell GPU (SM90/SM100).
+    flex_kernel_backend: str = "triton"
+
     lr: float = 6e-4
     weight_decay: float = 0.0
 
@@ -177,6 +185,10 @@ class DFlashConfig(BaseConfig):
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(
                 f"dflash.loss_backend must be one of ('chunked', 'torch', 'triton'), got {self.loss_backend!r}"
+            )
+        if self.flex_kernel_backend not in ("triton", "flash"):
+            raise ValueError(
+                f"dflash.flex_kernel_backend must be 'triton' or 'flash', got {self.flex_kernel_backend!r}"
             )
 
 
