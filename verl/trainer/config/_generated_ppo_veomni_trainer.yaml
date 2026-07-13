@@ -438,6 +438,7 @@ actor_rollout_ref:
       loss_teacher_temperature: 1.0
       loss_backend: chunked
       loss_chunk_size: 1024
+      flex_kernel_backend: triton
       mask_token_id: null
       target_layer_ids: null
       method: dflash
@@ -683,6 +684,7 @@ critic:
       loss_teacher_temperature: 1.0
       loss_backend: chunked
       loss_chunk_size: 1024
+      flex_kernel_backend: triton
       mask_token_id: null
       target_layer_ids: null
       method: dflash

@@ -181,6 +181,11 @@ dflash:
   # Vocab-streaming token chunk size for the chunked / triton backends.
   loss_chunk_size: 1024
 
+  # FlexAttention kernel backend for the draft's block-sparse attention: "triton"
+  # (default torch.compile flex kernel) or "flash" (FlashAttention-4 cute-dsl
+  # kernel; needs a recent flash_attn.cute + Hopper/Blackwell GPU).
+  flex_kernel_backend: triton
+
   mask_token_id: null
   target_layer_ids: null
 
