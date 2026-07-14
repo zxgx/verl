@@ -37,3 +37,17 @@ clip_grad: 1.0
 lr_scheduler_type: cosine
 
 override_optimizer_config: {}
+
+# Grad-spike step skipping: skip the optimizer step (grads zeroed, LR schedule
+# still advances) when the pre-clip global grad norm exceeds this factor times
+# the running median of recent applied-step norms. null disables. A clipped
+# spike update can still collapse a from-scratch model; skipping the one step
+# is far cheaper than the recovery.
+grad_spike_skip_factor: null
+
+# Sliding window of applied-step norms the running median is taken over.
+grad_spike_skip_window: 128
+
+# No skipping until this many applied steps are recorded (early-training norms
+# are legitimately large and decay fast).
+grad_spike_skip_min_history: 16

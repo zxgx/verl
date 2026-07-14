@@ -790,9 +790,36 @@ class VeOmniEngine(FSDPEngine):
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
 
+        # Lazily build the grad-spike skipper (optim.grad_spike_skip_factor).
+        skipper = getattr(self, "_grad_spike_skipper", None)
+        if skipper is None and getattr(self.optimizer_config, "grad_spike_skip_factor", None):
+            from verl.utils.grad_spike import GradSpikeSkipper
+
+            skipper = GradSpikeSkipper(
+                factor=self.optimizer_config.grad_spike_skip_factor,
+                window=self.optimizer_config.grad_spike_skip_window,
+                min_history=self.optimizer_config.grad_spike_skip_min_history,
+            )
+            self._grad_spike_skipper = skipper
+
+        self.grad_step_skipped = False
         # if grad_norm is not finite, skip the update
         if not torch.isfinite(grad_norm):
             print(f"WARN: grad_norm is not finite: {grad_norm}")
+            self.grad_step_skipped = True
+            self.optimizer.zero_grad()
+        elif skipper is not None and skipper.should_skip(grad_norm.item()):
+            # A clipped-but-misdirected spike update can collapse the model;
+            # dropping this one step is far cheaper than the recovery (see
+            # verl/utils/grad_spike.py). The pre-clip norm is identical on all
+            # ranks (all-reduced by the clip), so every rank skips
+            # consistently. The LR schedule still advances.
+            print(
+                f"WARN: grad spike: norm {grad_norm.item():.3f} > {skipper.factor:g} x "
+                f"median {skipper.last_median:.3f} (ratio {skipper.last_ratio:.1f}); "
+                f"skipping optimizer step"
+            )
+            self.grad_step_skipped = True
             self.optimizer.zero_grad()
         else:
             self.optimizer.step()

@@ -22,6 +22,9 @@ actor_rollout_ref:
       clip_grad: 1.0
       lr_scheduler_type: cosine
       override_optimizer_config: {}
+      grad_spike_skip_factor: null
+      grad_spike_skip_window: 128
+      grad_spike_skip_min_history: 16
     veomni:
       _target_: verl.workers.config.VeOmniEngineConfig
       param_offload: false
@@ -524,6 +527,9 @@ critic:
     clip_grad: 1.0
     lr_scheduler_type: cosine
     override_optimizer_config: {}
+    grad_spike_skip_factor: null
+    grad_spike_skip_window: 128
+    grad_spike_skip_min_history: 16
   veomni:
     _target_: verl.workers.config.VeOmniEngineConfig
     param_offload: false
