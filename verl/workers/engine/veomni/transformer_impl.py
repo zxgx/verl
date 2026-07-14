@@ -360,7 +360,15 @@ class VeOmniEngine(FSDPEngine):
                     "actor.model.use_remove_padding=True or "
                     "router_replay.mode='disabled'."
                 )
-            self._router_replay = VeOmniRouterReplay(sp_group=self.ulysses_parallel_group)
+            # Mirror the forward path's seqlen-bucket padding (see
+            # FSDPEngine.prepare_model_inputs -> ulysses_pad_and_slice_inputs,
+            # pad_to_multiple=seqlen_bucket_size) so REPLAY slices targets/mask
+            # to the SAME per-rank length as the native router's top_indices.
+            seqlen_bucket = getattr(self.engine_config, "seqlen_bucket_size", 1)
+            self._router_replay = VeOmniRouterReplay(
+                sp_group=self.ulysses_parallel_group,
+                pad_to_multiple=seqlen_bucket if seqlen_bucket and seqlen_bucket > 1 else 1,
+            )
             # Fails loudly if the VeOmni build in the environment does not
             # export `set_active_replay` yet (plan requires upgrading VeOmni
             # or disabling router_replay).

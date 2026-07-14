@@ -119,15 +119,25 @@ def _unpad_tensor(x: Tensor, dim: int, padding_size: int) -> Tensor:
     return x[tuple(slc)]
 
 
-def slice_input_tensor(x: Tensor, dim: int, padding: bool = True, group: ProcessGroup = None) -> Tensor:
+def slice_input_tensor(
+    x: Tensor, dim: int, padding: bool = True, group: ProcessGroup = None, pad_to_multiple: int = 1
+) -> Tensor:
     group = get_ulysses_sequence_parallel_group() if group is None else group
     sp_world_size = dist.get_world_size(group)
     sp_rank = get_ulysses_sequence_parallel_rank()
     dim_size = x.size(dim)
-    # pad before slice
-    if padding and dim_size % sp_world_size:
-        padding_size = sp_world_size - (dim_size % sp_world_size)
-        x = _pad_tensor(x, dim, padding_size)
+    # pad before slice. ``pad_to_multiple`` (> 1) rounds up to
+    # ``lcm(sp_world_size, pad_to_multiple)`` so the per-rank slice length
+    # matches what ``ulysses_pad`` produced on the forward path (which pads
+    # to the same multiple for seqlen bucketing). Default ``1`` preserves the
+    # legacy behavior of padding to ``sp_world_size`` only.
+    if padding:
+        align = sp_world_size
+        if pad_to_multiple and pad_to_multiple > 1:
+            align = math.lcm(align, int(pad_to_multiple))
+        if align > 1 and dim_size % align:
+            padding_size = align - (dim_size % align)
+            x = _pad_tensor(x, dim, padding_size)
     # slice the input tensor
     parts = x.size(dim) // sp_world_size
     slc = [slice(None)] * len(x.shape)

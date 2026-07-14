@@ -23,8 +23,8 @@ if [ "$rollout_mode" = "async" ]; then
 fi
 
 # ===================================== GPU Allocation =====================================
-n_gpus_rollout=${n_gpus_rollout:-16}
-n_gpus_training=${n_gpus_training:-16}
+n_gpus_rollout=${n_gpus_rollout:-8}
+n_gpus_training=${n_gpus_training:-8}
 n_nodes_rollout=${n_nodes_rollout:-2}
 n_nodes_train=${n_nodes_train:-2}
 
@@ -53,7 +53,7 @@ kl_loss_coef=0.0
 clip_ratio_low=0.2
 clip_ratio_high=0.28
 use_dynamic_bsz=True
-actor_ppo_max_token_len=${actor_ppo_max_token_len:-$((max_prompt_length + max_response_length) / 4)}
+actor_ppo_max_token_len=$(( (max_prompt_length + max_response_length) / 4 ))
 train_prompt_mini_bsz=${train_prompt_mini_bsz:-16}  # DEBUG
 actor_offload=${actor_offload:-False}
 loss_agg_mode="token-mean"
@@ -95,7 +95,7 @@ ACTOR_CONFIG="
     actor_rollout_ref.model.path=${MODEL_PATH} "
 
 # ===================================== Ref Config =====================================
-infer_ppo_max_token_len=${infer_ppo_max_token_len:-$((max_prompt_length + max_response_length) / 4)}
+infer_ppo_max_token_len=$(( (max_prompt_length + max_response_length) / 4 ))
 
 REF_CONFIG="
     actor_rollout_ref.ref.veomni.param_offload=True \
