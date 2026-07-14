@@ -799,6 +799,7 @@ class VeOmniEngine(FSDPEngine):
                 factor=self.optimizer_config.grad_spike_skip_factor,
                 window=self.optimizer_config.grad_spike_skip_window,
                 min_history=self.optimizer_config.grad_spike_skip_min_history,
+                max_consecutive_skips=getattr(self.optimizer_config, "grad_spike_skip_max_consecutive", 8),
             )
             self._grad_spike_skipper = skipper
 
@@ -822,6 +823,12 @@ class VeOmniEngine(FSDPEngine):
             self.grad_step_skipped = True
             self.optimizer.zero_grad()
         else:
+            if skipper is not None and skipper.last_escape:
+                print(
+                    f"WARN: grad spike persisted for {skipper.max_consecutive_skips} consecutive steps; "
+                    f"treating norm {grad_norm.item():.3f} as a regime shift -- applying (clipped) "
+                    f"updates again and re-learning the baseline"
+                )
             self.optimizer.step()
         return grad_norm.item()
 

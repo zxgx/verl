@@ -51,3 +51,9 @@ grad_spike_skip_window: 128
 # No skipping until this many applied steps are recorded (early-training norms
 # are legitimately large and decay fast).
 grad_spike_skip_min_history: 16
+
+# Escape hatch: after this many consecutive skips the elevated norm level is
+# treated as a genuine regime shift -- the window resets, updates resume, and
+# skipping re-arms after min_history fresh steps. Prevents a damaged model's
+# legitimately-high grads from being skipped forever against a frozen median.
+grad_spike_skip_max_consecutive: 8

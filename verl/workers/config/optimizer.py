@@ -95,6 +95,12 @@ class VeOmniOptimizerConfig(OptimizerConfig):
     # No skipping until this many applied steps are recorded (early-training
     # norms are legitimately large and decay fast).
     grad_spike_skip_min_history: int = 16
+    # Escape hatch: after this many consecutive skips the elevated norm level is
+    # treated as a genuine regime shift -- the window resets, updates resume, and
+    # skipping re-arms after min_history fresh steps. Prevents the deadlock where
+    # a damaged model's legitimately-high grads are skipped forever against a
+    # frozen median (observed: 650 update-less steps at norm ~160 vs median 3.2).
+    grad_spike_skip_max_consecutive: int = 8
 
 
 @dataclass

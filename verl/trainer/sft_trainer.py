@@ -438,7 +438,7 @@ class SFTTrainer:
                     metrics = _reduce_engine_metrics(metrics)
 
                     # TODO: we can actual accumulate metrics for N steps and perform aggregate metrics
-                    for k in ["loss", "grad_norm", "lr", "mfu"]:
+                    for k in ["loss", "grad_norm", "grad_step_skipped", "lr", "mfu"]:
                         if k in metrics.keys():
                             value = metrics.pop(k)
                             metrics[f"train/{k}"] = value

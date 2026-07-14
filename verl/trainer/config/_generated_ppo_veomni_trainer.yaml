@@ -25,6 +25,7 @@ actor_rollout_ref:
       grad_spike_skip_factor: null
       grad_spike_skip_window: 128
       grad_spike_skip_min_history: 16
+      grad_spike_skip_max_consecutive: 8
     veomni:
       _target_: verl.workers.config.VeOmniEngineConfig
       param_offload: false
@@ -530,6 +531,7 @@ critic:
     grad_spike_skip_factor: null
     grad_spike_skip_window: 128
     grad_spike_skip_min_history: 16
+    grad_spike_skip_max_consecutive: 8
   veomni:
     _target_: verl.workers.config.VeOmniEngineConfig
     param_offload: false
