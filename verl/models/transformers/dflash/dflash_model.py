@@ -153,7 +153,13 @@ class Qwen3DFlashAttention(nn.Module):
         self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
+        # Applied to the attention OUTPUT (pre-o_proj), not the probability
+        # matrix: the flex kernels (Triton and FA4) cannot express prob-matrix
+        # dropout (HF's flex wrapper raises on dropout > 0; the FA4 kernel has
+        # no dropout arg), so output dropout is the uniform, backend-agnostic
+        # form. Kernel-level dropout is always passed as 0 below.
         self.attention_dropout = config.attention_dropout
+        self.attn_output_dropout = nn.Dropout(config.attention_dropout)
         self.is_causal = False
         n_heads = config.num_attention_heads
         n_kv = config.num_key_value_heads
@@ -213,12 +219,16 @@ class Qwen3DFlashAttention(nn.Module):
                 k,
                 v,
                 attention_mask,
-                dropout=0.0 if not self.training else self.attention_dropout,
+                # Always 0: attention dropout is applied uniformly to the output
+                # below (see __init__) because the flex kernels cannot express
+                # prob-matrix dropout.
+                dropout=0.0,
                 scaling=self.scaling,
                 sliding_window=self.sliding_window,
                 **kwargs,
             )
         attn_output = attn_output.reshape(bsz, q_len, -1)
+        attn_output = self.attn_output_dropout(attn_output)
         return self.o_proj(attn_output)
 
 

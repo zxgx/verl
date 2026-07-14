@@ -86,6 +86,11 @@ def build_draft_config(dflash_config: DFlashConfig) -> Qwen3Config:
     # FlexAttention kernel backend ("triton" default, or "flash" for the FA4
     # cute-dsl kernel). Read by ``Qwen3DFlashAttention`` in dflash_model.py.
     config.flex_kernel_backend = dflash_config.flex_kernel_backend
+
+    # Optional draft attention-dropout override (applied to the attention
+    # output; see Qwen3DFlashAttention). None keeps the on-disk config value.
+    if dflash_config.attention_dropout is not None:
+        config.attention_dropout = dflash_config.attention_dropout
     if dflash_config.flex_kernel_backend == "flash" and config._attn_implementation != "flex_attention":
         logger.warning(
             "dflash.flex_kernel_backend='flash' requested but FlexAttention is unavailable; "

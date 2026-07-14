@@ -154,6 +154,12 @@ class DFlashConfig(BaseConfig):
     #               ``block_sparsity``) and a Hopper/Blackwell GPU (SM90/SM100).
     flex_kernel_backend: str = "triton"
 
+    # Draft attention dropout (None keeps the draft config.json value, typically
+    # 0.0). Applied to the attention OUTPUT (pre-o_proj), not the probability
+    # matrix -- the flex kernels (Triton and FA4) cannot express prob-matrix
+    # dropout -- so it is backend-agnostic and identical across kernels.
+    attention_dropout: Optional[float] = None
+
     lr: float = 6e-4
     weight_decay: float = 0.0
 
@@ -179,8 +185,7 @@ class DFlashConfig(BaseConfig):
             raise ValueError(f"dflash.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
         if self.e2e_tv_reduce_granularity not in ("block", "token"):
             raise ValueError(
-                "dflash.e2e_tv_reduce_granularity must be 'block' or 'token', "
-                f"got {self.e2e_tv_reduce_granularity!r}"
+                f"dflash.e2e_tv_reduce_granularity must be 'block' or 'token', got {self.e2e_tv_reduce_granularity!r}"
             )
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(
@@ -190,6 +195,8 @@ class DFlashConfig(BaseConfig):
             raise ValueError(
                 f"dflash.flex_kernel_backend must be 'triton' or 'flash', got {self.flex_kernel_backend!r}"
             )
+        if self.attention_dropout is not None and not 0.0 <= self.attention_dropout < 1.0:
+            raise ValueError(f"dflash.attention_dropout must be in [0, 1), got {self.attention_dropout!r}")
 
 
 @dataclass
@@ -333,8 +340,7 @@ class MtpConfig(BaseConfig):
             raise ValueError(f"mtp.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
         if self.e2e_tv_reduce_granularity not in ("block", "token"):
             raise ValueError(
-                "mtp.e2e_tv_reduce_granularity must be 'block' or 'token', "
-                f"got {self.e2e_tv_reduce_granularity!r}"
+                f"mtp.e2e_tv_reduce_granularity must be 'block' or 'token', got {self.e2e_tv_reduce_granularity!r}"
             )
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(

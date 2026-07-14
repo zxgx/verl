@@ -186,6 +186,12 @@ dflash:
   # kernel; needs a recent flash_attn.cute + Hopper/Blackwell GPU).
   flex_kernel_backend: triton
 
+  # Draft attention dropout (null keeps the draft config.json value, typically
+  # 0.0). Applied to the attention output (pre-o_proj), not the probability
+  # matrix -- the flex kernels cannot express prob-matrix dropout -- so it is
+  # identical across all attention backends.
+  attention_dropout: null
+
   mask_token_id: null
   target_layer_ids: null
 
