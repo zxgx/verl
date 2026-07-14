@@ -1056,7 +1056,11 @@ def fsdp2_sharded_save_to_cpu(
         global_spec: DTensorSpec of the first parameter (used to verify global rules during loading)
     """
     cpu_sharded_state = {}
-    global_spec = None  # Record global sharding rules (all parameters follow the same spec)
+    # Reference spec from the first DTensor param, used only as a coarse
+    # device_mesh guard at load time. Per-parameter placements may differ
+    # (e.g. MoE expert weights under expert parallelism), so each param's own
+    # spec is stored alongside its shard below and validated individually.
+    global_spec = None
 
     for param_name, param in model.named_parameters():
         # Only process sharded parameters of DTensor type (core parameters of FSDP2)
@@ -1119,10 +1123,18 @@ def fsdp2_sharded_load_from_cpu(
 
         # Handle different parameter types: DTensor sharded parameters vs. regular parameters
         if isinstance(param, DTensor):
-            # 1. Verify sharding rule consistency (placements must match original Spec)
+            # 1. Verify sharding rule consistency against THIS parameter's own
+            # current spec — not a single global spec. Models with expert
+            # parallelism (MoE) shard the fused expert weights
+            # (e.g. mlp.experts.gate_up_proj) with different placements than
+            # the attention/dense params, so a global-spec comparison spuriously
+            # fails. The saved shard only has to match the layout of the tensor
+            # we copy_ it back into, which is exactly ``param._spec``.
             assert saved_spec is not None, f"DTensorSpec missing in saved state for parameter {param_name}"
-            assert saved_spec.placements == target_spec.placements, (
-                f"Sharding strategy mismatch for parameter {param_name} (conflicts with global rules)!"
+            current_spec = param._spec
+            assert saved_spec.placements == current_spec.placements, (
+                f"Sharding strategy mismatch for parameter {param_name}: "
+                f"saved placements {saved_spec.placements} != current {current_spec.placements}."
             )
 
             # 2. Move CPU shard data to the current GPU (device of param._local_tensor)
