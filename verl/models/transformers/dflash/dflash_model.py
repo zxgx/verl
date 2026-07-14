@@ -89,6 +89,15 @@ def _flex_flash_forward(query, key, value, block_mask, scaling):
 
         from torch.nn.attention.flex_attention import flex_attention
 
+        # The FLASH lowering cannot compile symbolic shapes, so force static
+        # compilation (dynamic=False) and rely on the caller bucketing the
+        # attention problem to a bounded set of shapes (online.py's
+        # _pad_to_fa4_buckets). Each bucket recompiles this one frame once;
+        # raise dynamo's per-frame recompile budget so a long training run's
+        # bucket set never trips the limit -- tripping it silently falls back
+        # to eager flex attention, which materializes the full score matrix
+        # and OOMs at packed-training sizes.
+        torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 64)
         _COMPILED_FLEX_FLASH = torch.compile(
             partial(flex_attention, return_lse=False, kernel_options={"BACKEND": "FLASH"}),
             dynamic=False,

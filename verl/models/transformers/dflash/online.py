@@ -229,6 +229,42 @@ def create_dflash_sdpa_mask_packed(anchor_abs, sample_start, keep, total_nnz, bl
     return mask.view(1, 1, q_len, kv_len)
 
 
+# Static-shape buckets for the FA4 ("flash") flex kernel. The FLASH lowering
+# cannot compile symbolic shapes: automatic dynamic shapes fail to lower
+# (InductorError), and per-shape static compilation of packed (no_padding)
+# batches recompiles every step until dynamo's recompile limit trips and flex
+# falls back to the unfused eager path -- which materializes the full
+# (q_len, kv_len) score matrix and OOMs. Instead, pad the attention problem to
+# a bounded set of shapes so each bucket compiles once and is reused.
+_FA4_Q_BUCKET_BLOCKS = 64  # anchor-block count rounded up to a multiple of this
+_FA4_KV_BUCKET = 8192  # packed context length rounded up to a multiple of this
+
+
+def _pad_to_fa4_buckets(anchor_abs, sample_start, keep, total_nnz):
+    """Pad the anchor-block set / context length to FA4 static-shape buckets.
+
+    Padded blocks get ``anchor=0, start=0, keep=True``: their context window
+    ``[0, 0)`` is empty, so they attend only to their own intra-block draft
+    tokens (an all-masked query row is NaN-prone), and their outputs are sliced
+    off before the loss. Padded context positions can never be attended because
+    every real block's context window ends at its anchor, which lies before the
+    real ``total_nnz``.
+
+    Returns ``(anchor_pad, start_pad, keep_pad, nnz_pad)`` for the attention
+    inputs only -- label / loss tensors must keep using the real (unpadded)
+    anchors.
+    """
+    n = anchor_abs.shape[0]
+    n_pad = -(-n // _FA4_Q_BUCKET_BLOCKS) * _FA4_Q_BUCKET_BLOCKS
+    nnz_pad = -(-total_nnz // _FA4_KV_BUCKET) * _FA4_KV_BUCKET
+    if n_pad > n:
+        pad = n_pad - n
+        anchor_abs = torch.cat([anchor_abs, anchor_abs.new_zeros(pad)])
+        sample_start = torch.cat([sample_start, sample_start.new_zeros(pad)])
+        keep = torch.cat([keep, keep.new_ones(pad)])
+    return anchor_abs, sample_start, keep, nnz_pad
+
+
 def create_dflash_block_mask_packed(anchor_abs, sample_start, keep, total_nnz, block_size, device):
     """FlexAttention BlockMask variant of :func:`create_dflash_sdpa_mask_packed`.
 
@@ -301,6 +337,7 @@ def dflash_train_forward(
     num_anchors: int,
     loss_decay_gamma: Optional[float],
     attention_backend: str = "sdpa",
+    flex_kernel_backend: str = "triton",
     sp_group: Optional[dist.ProcessGroup] = None,
     sp_size: int = 1,
     sp_rank: int = 0,
@@ -336,6 +373,10 @@ def dflash_train_forward(
         num_anchors: max parallel draft blocks per sample.
         loss_decay_gamma: exponential position decay (None disables).
         attention_backend: ``"flex_attention"`` or ``"sdpa"``/``"eager"``.
+        flex_kernel_backend: flex kernel selector (``"triton"`` default or
+            ``"flash"`` for FA4). ``"flash"`` additionally pads the attention
+            problem to static shape buckets (see :func:`_pad_to_fa4_buckets`)
+            because the FA4 lowering cannot compile symbolic shapes.
         sp_group / sp_size / sp_rank: Ulysses sequence-parallel context. ``sp_size``
             ``> 1`` enables anchor partitioning across the SP group.
         anchor_seed: optional explicit RNG seed for anchor sampling. When given,
@@ -426,7 +467,17 @@ def dflash_train_forward(
     keep = keep_all[own_idx]
 
     # --- draft inputs (packed) ---
-    noise_embedding = _create_noise_embed(embed_fn, mask_token_id, input_ids, anchor_abs, keep, block_size)
+    # FA4 static-shape bucketing: pad the *attention* inputs (anchors, context)
+    # to a bounded set of shapes. Label / loss tensors below keep using the real
+    # (unpadded) anchor_abs / sample_start / keep.
+    use_flex = attention_backend == "flex_attention" and _FLEX_AVAILABLE
+    n_own = anchor_abs.shape[0]
+    if use_flex and flex_kernel_backend == "flash":
+        anchor_attn, start_attn, keep_attn, ctx_nnz = _pad_to_fa4_buckets(anchor_abs, sample_start, keep, total_nnz)
+    else:
+        anchor_attn, start_attn, keep_attn, ctx_nnz = anchor_abs, sample_start, keep, total_nnz
+
+    noise_embedding = _create_noise_embed(embed_fn, mask_token_id, input_ids, anchor_attn, keep_attn, block_size)
 
     # Context RoPE positions: real ones from the base input when provided, else
     # per-sample-relative arange. Draft block k is anchored at pos[anchor]+k so it
@@ -435,21 +486,29 @@ def dflash_train_forward(
         context_position_ids = _packed_position_ids(cu_seqlens, total_nnz, device)
     else:
         context_position_ids = position_ids.reshape(1, total_nnz).to(device)
+    target_hidden_b = target_hidden.unsqueeze(0)
+    if ctx_nnz != total_nnz:
+        # Bucket-pad the context tail (zero features, position 0). Unreachable by
+        # construction: every real block's context window ends at its anchor.
+        context_position_ids = F.pad(context_position_ids, (0, ctx_nnz - total_nnz))
+        target_hidden_b = F.pad(target_hidden_b, (0, 0, 0, ctx_nnz - total_nnz))
     offsets = torch.arange(block_size, device=device).view(1, -1)
-    draft_position_ids = (context_position_ids[0, anchor_abs].view(-1, 1) + offsets).view(1, -1)
+    draft_position_ids = (context_position_ids[0, anchor_attn].view(-1, 1) + offsets).view(1, -1)
     full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
 
-    if attention_backend == "flex_attention" and _FLEX_AVAILABLE:
-        attn_mask = create_dflash_block_mask_packed(anchor_abs, sample_start, keep, total_nnz, block_size, device)
+    if use_flex:
+        attn_mask = create_dflash_block_mask_packed(anchor_attn, start_attn, keep_attn, ctx_nnz, block_size, device)
     else:
-        attn_mask = create_dflash_sdpa_mask_packed(anchor_abs, sample_start, keep, total_nnz, block_size, device)
+        attn_mask = create_dflash_sdpa_mask_packed(anchor_attn, start_attn, keep_attn, ctx_nnz, block_size, device)
 
     last_hidden = draft_transformer(
         position_ids=full_position_ids,
         noise_embedding=noise_embedding,
-        target_hidden=target_hidden.unsqueeze(0),
+        target_hidden=target_hidden_b,
         attention_mask=attn_mask,
     )
+    # Drop bucket-padded draft blocks before the loss (no-op when unpadded).
+    last_hidden = last_hidden[:, : n_own * block_size]
     flat_hidden = last_hidden.reshape(-1, last_hidden.size(-1))  # (N_own*block_size, H)
 
     # --- labels: block position k predicts input_ids[anchor + k] ---

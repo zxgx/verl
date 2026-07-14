@@ -287,6 +287,9 @@ def _run_dflash_branch(model: nn.Module, output):
         num_anchors=cfg.num_anchors,
         loss_decay_gamma=cfg.loss_decay_gamma,
         attention_backend=model._dflash_attn_backend,
+        # Same source the draft attention layers read (set by build_draft_config),
+        # so the bucketing gate in online.py can never disagree with the kernel.
+        flex_kernel_backend=getattr(model._dflash_export_config, "flex_kernel_backend", "triton"),
         sp_group=inputs.get("sp_group", None),
         sp_size=inputs.get("sp_size", 1),
         sp_rank=inputs.get("sp_rank", 0),
