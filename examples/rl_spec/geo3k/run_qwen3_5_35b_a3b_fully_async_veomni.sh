@@ -70,7 +70,7 @@ ACTOR_CONFIG="
     actor_rollout_ref.actor.use_dynamic_bsz=${use_dynamic_bsz} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_ppo_max_token_len} \
     actor_rollout_ref.actor.optim.lr=1e-6 \
-    actor_rollout_ref.actor.optim.lr_warmup_steps=10 \
+    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.05 \
     actor_rollout_ref.actor.optim.weight_decay=0.1 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${train_prompt_mini_bsz} \
     actor_rollout_ref.actor.entropy_coeff=0 \
@@ -151,7 +151,7 @@ ALGORITHM_CONFIG="
 # ===================================== Trainer =====================================
 total_epochs=${total_epochs:-200}
 test_freq=${test_freq:-10}
-save_freq=${save_freq:-20}  # DEBUG
+save_freq=${save_freq:--1}  # DEBUG
 total_rollout_steps=${total_rollout_steps:-$(( 64 * 100 ))}
 
 TRAINER_CONFIG="

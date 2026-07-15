@@ -254,12 +254,19 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         await self._setup_hybrid_checkpoint_manager()
 
     def _compute_total_training_steps(self):
-        """Derive the total optimizer/training horizon from static config alone.
+        """Derive the training horizon (in *param-version* steps) from static config.
 
         Mirrors ``FullyAsyncRollouter.set_max_required_samples`` so the LR scheduler
-        can be built with a valid ``total_training_steps`` *before* the workers capture
-        their config. Without this, cosine schedulers (the veomni default) are built
-        with ``total_training_steps=-1`` and collapse the learning rate to 0.
+        can be built with a valid horizon *before* the workers capture their config.
+        Without this, cosine schedulers (the veomni default) are built with
+        ``total_training_steps=-1`` and collapse the learning rate to 0.
+
+        The returned value counts *param-version* steps (the progress-bar unit, one per
+        ``trigger_parameter_sync_step`` optimizer updates). The LR scheduler steps once
+        per optimizer update, so ``_apply_total_train_steps`` scales this up via
+        ``_lr_scheduler_horizon`` before it reaches the optimizer config; otherwise the
+        cosine decay collapses the LR to 0 at ``1 / trigger_parameter_sync_step`` of the
+        run.
 
         Note: this uses the uncapped ``rollout.total_rollout_steps`` and does not know
         the dataloader length (owned by the rollouter), so it can slightly overestimate
@@ -279,17 +286,35 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             return None
         return max(1, int(total_rollout_steps / denom))
 
+    def _lr_scheduler_horizon(self, total_training_steps):
+        """Convert a param-version horizon into LR-scheduler (optimizer-step) units.
+
+        ``total_training_steps`` counts param-version steps (the progress-bar unit).
+        The LR scheduler is stepped once per optimizer update (one ``update_actor``
+        call), and there are ``trigger_parameter_sync_step`` such updates per param
+        version. So the scheduler horizon is ``total_training_steps *
+        trigger_parameter_sync_step``.
+        """
+        return int(total_training_steps) * max(1, int(self.trigger_parameter_sync_step))
+
     def _apply_total_train_steps(self, total_training_steps):
-        """Store the horizon and inject it into the actor/critic optim configs."""
+        """Store the param-version horizon and inject the LR horizon into optim configs.
+
+        ``total_training_steps`` is the param-version count used for the progress bar.
+        The value injected into ``optim.total_training_steps`` is the LR-scheduler
+        horizon (optimizer-step units), which is ``trigger_parameter_sync_step`` times
+        larger. See ``_lr_scheduler_horizon``.
+        """
         self.total_train_steps = total_training_steps
+        lr_scheduler_steps = self._lr_scheduler_horizon(total_training_steps)
 
         try:
             OmegaConf.set_struct(self.config, True)
             with open_dict(self.config):
                 if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
-                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
+                    self.config.actor_rollout_ref.actor.optim.total_training_steps = lr_scheduler_steps
                 if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = total_training_steps
+                    self.config.critic.optim.total_training_steps = lr_scheduler_steps
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
@@ -308,27 +333,35 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         self._apply_total_train_steps(total_training_steps)
 
         if previous is None or previous != total_training_steps:
-            self._rebuild_worker_lr_schedulers(total_training_steps)
+            self._rebuild_worker_lr_schedulers(self._lr_scheduler_horizon(total_training_steps))
             if previous is not None:
                 print(
                     f"[FullyAsyncTrainer] Rebuilt LR scheduler horizon from pre-computed "
-                    f"{previous} to exact {total_training_steps} (dataloader/epoch-capped)."
+                    f"{previous} to exact {total_training_steps} param-version steps (dataloader/epoch-capped)."
                 )
             else:
-                print(f"[FullyAsyncTrainer] Built LR scheduler horizon with exact {total_training_steps}.")
+                print(
+                    f"[FullyAsyncTrainer] Built LR scheduler horizon with exact {total_training_steps} "
+                    f"param-version steps."
+                )
 
         self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
 
-    def _rebuild_worker_lr_schedulers(self, total_training_steps):
-        """Rebuild the LR scheduler on the training workers with the exact horizon."""
+    def _rebuild_worker_lr_schedulers(self, lr_scheduler_steps):
+        """Rebuild the LR scheduler on the training workers.
+
+        ``lr_scheduler_steps`` is the horizon in optimizer-step units (already scaled by
+        ``trigger_parameter_sync_step`` via ``_lr_scheduler_horizon``), matching the cadence
+        at which the workers step the scheduler (once per ``update_actor`` call).
+        """
         try:
-            self.actor_wg.set_total_training_steps(total_training_steps)
+            self.actor_wg.set_total_training_steps(lr_scheduler_steps)
             if self.use_critic:
-                self.critic_wg.set_total_training_steps(total_training_steps)
+                self.critic_wg.set_total_training_steps(lr_scheduler_steps)
         except Exception as e:
             print(
                 f"[FullyAsyncTrainer] Warning: failed to rebuild LR scheduler with "
-                f"total_training_steps={total_training_steps}: {e}"
+                f"total_training_steps={lr_scheduler_steps}: {e}"
             )
 
     def get_actor_wg(self):
@@ -439,7 +472,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         precomputed_steps = self._compute_total_training_steps()
         if precomputed_steps is not None:
             self._apply_total_train_steps(precomputed_steps)
-            print(f"[FullyAsyncTrainer] Pre-computed total_training_steps={precomputed_steps} for LR scheduler")
+            print(
+                f"[FullyAsyncTrainer] Pre-computed total_training_steps={precomputed_steps} param-version steps "
+                f"(LR scheduler horizon={self._lr_scheduler_horizon(precomputed_steps)} optimizer steps)"
+            )
         else:
             print(
                 "[FullyAsyncTrainer] Could not pre-compute total_training_steps from config; "

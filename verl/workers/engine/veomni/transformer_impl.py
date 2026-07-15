@@ -94,13 +94,17 @@ def _register_dflash_param_groups_multi_optimizer(
     module: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     dflash_groups: Sequence[dict[str, Any]],
-) -> None:
+) -> list[dict[str, Any]]:
     """Add DFlash param groups to each sub-optimizer inside VeOmni ``MultiOptimizer``.
 
     ``MultiOptimizer`` does not initialize ``torch.optim.Optimizer`` state (no
     ``defaults``), so ``add_param_group`` must not be called on the wrapper.
     Also extend ``module._extra_parallel_param_groups`` so EP-aware grad
     clipping includes draft parameters.
+
+    Returns the created param-group dicts (the live objects appended to the
+    sub-optimizers, whose ``lr`` the scheduler updates in place) so callers can
+    read the current drafter LR for metric reporting.
     """
     ps = parallel_state.get_parallel_state()
     optimizers_dict = getattr(optimizer, "optimizers_dict", None)
@@ -115,6 +119,7 @@ def _register_dflash_param_groups_multi_optimizer(
             "If you hit this on a custom optimizer path, report the configuration."
         )
 
+    created_groups: list[dict[str, Any]] = []
     for group in dflash_groups:
         group_opts = {k: v for k, v in group.items() if k != "params"}
         per_ep, non_ep = _split_draft_params_by_extra_parallel(
@@ -132,7 +137,9 @@ def _register_dflash_param_groups_multi_optimizer(
                     f"MultiOptimizer has no sub-optimizer key {para!r}. "
                     "Unsupported optimizer / parallelism combination for DFlash."
                 )
-            sub.add_param_group({"params": plist, **group_opts})
+            new_group = {"params": plist, **group_opts}
+            sub.add_param_group(new_group)
+            created_groups.append(new_group)
             ep_groups[para].extend(plist)
 
         if non_ep:
@@ -142,8 +149,12 @@ def _register_dflash_param_groups_multi_optimizer(
                     "DFlash training: draft has non-ExtraParallel parameters but the VeOmni "
                     "MultiOptimizer has no 'non_extra_parallel' sub-optimizer."
                 )
-            sub.add_param_group({"params": non_ep, **group_opts})
+            new_group = {"params": non_ep, **group_opts}
+            sub.add_param_group(new_group)
+            created_groups.append(new_group)
             ep_groups["non_extra_parallel"].extend(non_ep)
+
+    return created_groups
 
 
 class VeOmniEngine(FSDPEngine):
@@ -283,6 +294,10 @@ class VeOmniEngine(FSDPEngine):
             and not self.engine_config.forward_only
         )
         self._dflash_num_micro_batches = 1
+        # References to the draft's optimizer param-group dicts (when training). The LR
+        # scheduler updates each group's ``lr`` in place, so reading ``group["lr"]`` here
+        # yields the current drafter LR for metric reporting (see _maybe_compute_dflash_loss).
+        self._dflash_optim_groups: list[dict[str, Any]] = []
         if self._dflash_train_enabled and not self.use_remove_padding:
             # The frozen path never runs the draft forward, so the rmpad loss-mask
             # requirement only applies when actually training the draft.
@@ -504,10 +519,13 @@ class VeOmniEngine(FSDPEngine):
         if train:
             dflash_groups = list(module.dflash_optimizer_param_groups())
             if getattr(optimizer, "_is_multi_optimizer", False):
-                _register_dflash_param_groups_multi_optimizer(module, optimizer, dflash_groups)
+                self._dflash_optim_groups = _register_dflash_param_groups_multi_optimizer(
+                    module, optimizer, dflash_groups
+                )
             else:
                 for group in dflash_groups:
                     optimizer.add_param_group(group)
+                self._dflash_optim_groups = dflash_groups
         else:
             module.dflash_draft.requires_grad_(False)
         log_gpu_memory_usage("After build DFlash draft", logger=logger)
@@ -1493,6 +1511,13 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         from verl.utils.metric import AggregationType, Metric
 
         metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        # Report the drafter's current LR alongside the other actor/dflash/* metrics
+        # (only reachable when the draft is trained). The draft optimizes on its own
+        # param group / LR schedule, distinct from the base actor LR reported as
+        # ``actor/lr``; the scheduler updates ``group["lr"]`` in place each step.
+        if self._dflash_optim_groups:
+            drafter_lr = float(self._dflash_optim_groups[0]["lr"])
+            metric_dict["actor/dflash/lr"] = Metric(value=drafter_lr, aggregation=AggregationType.MEAN)
         return scaled_loss, metric_dict
 
     def _set_mtp_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
