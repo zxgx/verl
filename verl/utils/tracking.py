@@ -185,21 +185,38 @@ class Tracking:
             if backend is None or default_backend in backend:
                 logger_instance.log(data=data, step=step)
 
+    def finish(self):
+        """Gracefully flush and close all active logger backends.
+
+        wandb (and vemlp_wandb) stage step-keyed ``log`` calls and only commit the
+        pending step on the next step advance or an explicit finish; calling this at
+        the end of training commits the final step and marks each run as finished.
+
+        Idempotent and failure-isolated: each backend is finalized at most once, and
+        an error while finishing one backend never prevents the others from closing.
+        Backends without a ``finish`` method (e.g. mlflow, console) are skipped.
+        """
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+
+        # Backends whose finish() expects an explicit exit_code; the rest that expose
+        # a finish() are closed with a plain call.
+        exit_code_backends = ("wandb", "vemlp_wandb")
+        for backend, instance in self.logger.items():
+            finish_fn = getattr(instance, "finish", None)
+            if finish_fn is None:
+                continue
+            try:
+                if backend in exit_code_backends:
+                    finish_fn(exit_code=0)
+                else:
+                    finish_fn()
+            except Exception as e:
+                logger.warning("Tracking.finish: failed to finish %r logger: %s", backend, e)
+
     def __del__(self):
-        if "wandb" in self.logger:
-            self.logger["wandb"].finish(exit_code=0)
-        if "swanlab" in self.logger:
-            self.logger["swanlab"].finish()
-        if "vemlp_wandb" in self.logger:
-            self.logger["vemlp_wandb"].finish(exit_code=0)
-        if "tensorboard" in self.logger:
-            self.logger["tensorboard"].finish()
-        if "clearml" in self.logger:
-            self.logger["clearml"].finish()
-        if "trackio" in self.logger:
-            self.logger["trackio"].finish()
-        if "file" in self.logger:
-            self.logger["file"].finish()
+        self.finish()
 
 
 class ClearMLLogger:

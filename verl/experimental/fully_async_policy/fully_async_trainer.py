@@ -509,18 +509,25 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
 
         # Use queue mode, no need for traditional dataloader iterator
         # Initialize to get the first batch of data
-        while True:
-            try:
-                await self.fit_step()
-            except TrainingStopException:
-                print("[FullyAsyncTrainer] Training stopped by queue termination signal")
-                break
+        try:
+            while True:
+                try:
+                    await self.fit_step()
+                except TrainingStopException:
+                    print("[FullyAsyncTrainer] Training stopped by queue termination signal")
+                    break
 
-        self.progress_bar.close()
-        if self.current_param_version % self.config.trainer.test_freq != 0 or self.local_trigger_step > 1:
-            await self._fit_update_weights()
-            await self._fit_validate()
-        self._fit_save_checkpoint(force=True)
+            self.progress_bar.close()
+            if self.current_param_version % self.config.trainer.test_freq != 0 or self.local_trigger_step > 1:
+                await self._fit_update_weights()
+                await self._fit_validate()
+            self._fit_save_checkpoint(force=True)
+        finally:
+            # Explicitly flush/close all loggers. wandb stages step-keyed logs and only
+            # commits the pending step on the next advance or an explicit finish, so
+            # without this the final step is never committed (self.logger is held by
+            # this long-lived Ray actor, so Tracking.__del__ can't be relied upon).
+            self.logger.finish()
 
     async def fit_step(self, batch_dict: dict = None):
         """
