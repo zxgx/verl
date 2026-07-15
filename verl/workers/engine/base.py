@@ -95,6 +95,21 @@ class BaseEngine:
         """
         raise NotImplementedError
 
+    def set_lr_scheduler_total_steps(self, total_training_steps: int):
+        """Rebuild the LR scheduler for a new total training-step horizon.
+
+        Intended to be called once the exact training horizon is known and BEFORE any
+        optimizer step has been taken. This is needed in fully-async mode, where the
+        dataloader-aware horizon (which accounts for dataset length and the epoch cap)
+        is only available after the rollouter builds its dataloader -- i.e. after the
+        scheduler was already constructed. No-op when the engine has no optimizer
+        (e.g. inference / reference engines).
+
+        Args:
+            total_training_steps (int): The confirmed number of optimizer update steps.
+        """
+        raise NotImplementedError
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         """
         Perform a forward pass and optionally a backward pass on a batch of data.

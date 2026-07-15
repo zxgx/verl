@@ -501,6 +501,18 @@ class FSDPEngine(BaseEngine):
             raise NotImplementedError(f"LR scheduler type {lr_scheduler_type} is not supported")
         return lr_scheduler
 
+    def set_lr_scheduler_total_steps(self, total_training_steps: int):
+        self.optimizer_config.total_training_steps = total_training_steps
+        if getattr(self, "optimizer", None) is None:
+            return
+        self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
+        # FSDPCheckpointManager caches the scheduler object passed at construction time.
+        # Repoint it to the rebuilt scheduler so checkpoint save/resume operate on the
+        # scheduler that training actually uses. This method is invoked before the first
+        # optimizer step (and, on resume, before load_checkpoint), so no progress is lost.
+        if getattr(self, "checkpoint_manager", None) is not None:
+            self.checkpoint_manager.lr_scheduler = self.lr_scheduler
+
     def _apply_qat(self, module):
         """Apply QAT transformations to the model before FSDP wrapping."""
         from verl.utils.qat.core import apply_qat, enable_qat_fuse

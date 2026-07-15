@@ -253,7 +253,34 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         await self._setup_checkpoint_manager()
         await self._setup_hybrid_checkpoint_manager()
 
-    def set_total_train_steps(self, total_training_steps):
+    def _compute_total_training_steps(self):
+        """Derive the total optimizer/training horizon from static config alone.
+
+        Mirrors ``FullyAsyncRollouter.set_max_required_samples`` so the LR scheduler
+        can be built with a valid ``total_training_steps`` *before* the workers capture
+        their config. Without this, cosine schedulers (the veomni default) are built
+        with ``total_training_steps=-1`` and collapse the learning rate to 0.
+
+        Note: this uses the uncapped ``rollout.total_rollout_steps`` and does not know
+        the dataloader length (owned by the rollouter), so it can slightly overestimate
+        when the run is dataset-limited. That only makes cosine decay gentler, never
+        zero. The exact value is reconciled later in ``set_total_train_steps``.
+
+        Returns:
+            int if it can be determined from config, else None.
+        """
+        override = self.config.trainer.get("total_training_steps", None)
+        if override is not None and override > 0:
+            return int(override)
+
+        total_rollout_steps = self.config.rollout.get("total_rollout_steps", None)
+        denom = self.required_samples * self.trigger_parameter_sync_step
+        if not total_rollout_steps or total_rollout_steps <= 0 or denom <= 0:
+            return None
+        return max(1, int(total_rollout_steps / denom))
+
+    def _apply_total_train_steps(self, total_training_steps):
+        """Store the horizon and inject it into the actor/critic optim configs."""
         self.total_train_steps = total_training_steps
 
         try:
@@ -266,7 +293,43 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
+    def set_total_train_steps(self, total_training_steps):
+        """Apply the exact (dataloader-aware) training horizon from the rollouter.
+
+        ``init_workers()`` pre-builds the LR scheduler with a config-derived estimate so
+        it is never degenerate. The rollouter, however, knows the exact horizon because it
+        owns the dataloader (``min(rollout.total_rollout_steps, len(train_dataloader) *
+        total_epochs)`` divided by ``required_samples * trigger_parameter_sync_step``).
+        Here we apply that exact value by rebuilding the LR scheduler on the actor/critic
+        workers. This RPC runs before checkpoint load / weight sync / the training loop, so
+        no optimizer step has occurred yet and the rebuild is safe.
+        """
+        previous = self.total_train_steps
+        self._apply_total_train_steps(total_training_steps)
+
+        if previous is None or previous != total_training_steps:
+            self._rebuild_worker_lr_schedulers(total_training_steps)
+            if previous is not None:
+                print(
+                    f"[FullyAsyncTrainer] Rebuilt LR scheduler horizon from pre-computed "
+                    f"{previous} to exact {total_training_steps} (dataloader/epoch-capped)."
+                )
+            else:
+                print(f"[FullyAsyncTrainer] Built LR scheduler horizon with exact {total_training_steps}.")
+
         self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
+
+    def _rebuild_worker_lr_schedulers(self, total_training_steps):
+        """Rebuild the LR scheduler on the training workers with the exact horizon."""
+        try:
+            self.actor_wg.set_total_training_steps(total_training_steps)
+            if self.use_critic:
+                self.critic_wg.set_total_training_steps(total_training_steps)
+        except Exception as e:
+            print(
+                f"[FullyAsyncTrainer] Warning: failed to rebuild LR scheduler with "
+                f"total_training_steps={total_training_steps}: {e}"
+            )
 
     def get_actor_wg(self):
         """Get actor worker group"""
@@ -369,6 +432,20 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         2. Worker groups for each role (actor, critic, etc.)
         """
         self._init_resource_pools()
+        # Confirm the training horizon and inject it into the actor/critic optim configs
+        # BEFORE the workers capture their config, so the LR scheduler is built with a
+        # valid total_training_steps. Otherwise cosine schedules (veomni default) are
+        # built with total_training_steps=-1 and collapse the learning rate to 0.
+        precomputed_steps = self._compute_total_training_steps()
+        if precomputed_steps is not None:
+            self._apply_total_train_steps(precomputed_steps)
+            print(f"[FullyAsyncTrainer] Pre-computed total_training_steps={precomputed_steps} for LR scheduler")
+        else:
+            print(
+                "[FullyAsyncTrainer] Could not pre-compute total_training_steps from config; "
+                "the LR scheduler will use the value provided later via set_total_train_steps "
+                "(cosine schedules may be degenerate if this remains unset)."
+            )
         self._create_worker_classes()
         self._init_worker_groups()
         self._init_models()

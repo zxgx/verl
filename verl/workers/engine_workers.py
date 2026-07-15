@@ -430,6 +430,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_total_training_steps(self, total_training_steps):
+        """Rebuild the LR scheduler with the confirmed training horizon.
+
+        See ``BaseEngine.set_lr_scheduler_total_steps``. Used by fully-async training to
+        apply the exact (dataloader-aware) horizon after the scheduler was first built.
+        """
+        self.engine.set_lr_scheduler_total_steps(total_training_steps)
+
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """Hybrid worker that includes actor model, rollout and optional ref model.
@@ -662,6 +671,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_total_training_steps(self, total_training_steps):
+        """Rebuild the actor LR scheduler with the confirmed (dataloader-aware) horizon.
+
+        See ``BaseEngine.set_lr_scheduler_total_steps``. No-op for ref-only workers.
+        """
+        if getattr(self, "actor", None) is not None:
+            self.actor.engine.set_lr_scheduler_total_steps(total_training_steps)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):
