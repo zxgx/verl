@@ -143,6 +143,12 @@ class BaseEngine:
         if self.is_mp_src_rank_with_outputs():
             assert "grad_norm" not in outputs["metrics"]
             outputs["metrics"]["grad_norm"] = grad_norm
+            # Engines with grad-spike step skipping expose whether this step's
+            # update was dropped (1.0 = skipped); attribute absent = engine
+            # doesn't support it.
+            skipped = getattr(self, "grad_step_skipped", None)
+            if skipped is not None:
+                outputs["metrics"]["grad_step_skipped"] = float(skipped)
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:

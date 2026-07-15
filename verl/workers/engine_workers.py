@@ -194,6 +194,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         if isinstance(grad_norm, torch.Tensor):
             grad_norm = grad_norm.detach().item()
         lr = metrics.pop("lr", None)
+        # Rank-identical by construction (the skip decision is made on the
+        # all-reduced grad norm), so no gather -- keep it a scalar for logging.
+        grad_step_skipped = metrics.pop("grad_step_skipped", None)
 
         # For other metrics, we perform all gather in dp group (only if DP > 1)
         if dp_group is not None:
@@ -205,6 +208,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
             final_metrics["grad_norm"] = grad_norm
         if lr is not None:
             final_metrics["lr"] = lr
+        if grad_step_skipped is not None:
+            final_metrics["grad_step_skipped"] = grad_step_skipped
 
         # log memory
         final_metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024**3)
