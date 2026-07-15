@@ -30,6 +30,48 @@ from verl.utils.import_utils import deprecated
 logger = logging.getLogger(__name__)
 
 
+def spec_decode_rollout_enabled(rollout_config) -> bool:
+    """Whether MTP or DFlash speculative-decoding rollout is enabled for a rollout config.
+
+    Shared gating used by both the sync PPO trainer and the fully-async rollouter to decide
+    whether to pop/report engine-level spec-decode counters. Only vLLM exposes these stats.
+
+    Args:
+        rollout_config: The ``actor_rollout_ref.rollout`` config node.
+    """
+    if getattr(rollout_config, "name", None) != "vllm":
+        return False
+    mtp = getattr(rollout_config, "mtp", None)
+    if mtp is not None and mtp.enable and mtp.enable_rollout:
+        return True
+    dflash = getattr(rollout_config, "dflash", None)
+    return dflash is not None and dflash.enable and dflash.enable_rollout
+
+
+def compute_spec_decode_metrics_from_engine(stats) -> dict:
+    """Aggregate engine-level speculative-decoding counters into rollout metrics.
+
+    Fallback for vLLM builds that don't expose per-request spec-decode stats: vLLM only reports
+    these engine-wide (``SchedulerStats.spec_decoding_stats``), so we get a single set of summed
+    counters per training step instead of per-request values. ``stats`` is
+    ``{num_drafts, num_draft_tokens, num_accepted_tokens}`` summed across rollout engines.
+
+    Definitions mirror vLLM's own metrics: acceptance rate = accepted / drafted tokens, and mean
+    acceptance length = 1 (always-accepted bonus token) + accepted tokens per draft step.
+    """
+    if not stats:
+        return {}
+    num_drafts = int(stats.get("num_drafts", 0))
+    num_draft_tokens = int(stats.get("num_draft_tokens", 0))
+    num_accepted_tokens = int(stats.get("num_accepted_tokens", 0))
+    if num_draft_tokens <= 0 or num_drafts <= 0:
+        return {}
+    return {
+        "rollout/spec_accept_rate": float(num_accepted_tokens / num_draft_tokens),
+        "rollout/spec_accept_length": float(1.0 + num_accepted_tokens / num_drafts),
+    }
+
+
 @deprecated("verl.utils.metric.reduce_metrics")
 def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
     """

@@ -43,10 +43,12 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
+    compute_spec_decode_metrics_from_engine,
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_variance_proxy_metrics,
     process_validation_metrics,
+    spec_decode_rollout_enabled,
 )
 from verl.trainer.ppo.reward import extract_reward
 from verl.trainer.ppo.utils import (
@@ -179,30 +181,6 @@ def compute_spec_decode_metrics(
     return {
         "rollout/spec_accept_rate": float(sum(per_sample_accept_rate) / n),
         "rollout/spec_accept_length": float(sum(per_sample_accept_length) / n),
-    }
-
-
-def compute_spec_decode_metrics_from_engine(stats) -> dict:
-    """Aggregate engine-level speculative-decoding counters into rollout metrics.
-
-    Fallback for vLLM builds that don't expose per-request spec-decode stats: vLLM only reports
-    these engine-wide (``SchedulerStats.spec_decoding_stats``), so we get a single set of summed
-    counters per training step instead of per-request values. ``stats`` is
-    ``{num_drafts, num_draft_tokens, num_accepted_tokens}`` summed across rollout engines.
-
-    Definitions mirror vLLM's own metrics: acceptance rate = accepted / drafted tokens, and mean
-    acceptance length = 1 (always-accepted bonus token) + accepted tokens per draft step.
-    """
-    if not stats:
-        return {}
-    num_drafts = int(stats.get("num_drafts", 0))
-    num_draft_tokens = int(stats.get("num_draft_tokens", 0))
-    num_accepted_tokens = int(stats.get("num_accepted_tokens", 0))
-    if num_draft_tokens <= 0 or num_drafts <= 0:
-        return {}
-    return {
-        "rollout/spec_accept_rate": float(num_accepted_tokens / num_draft_tokens),
-        "rollout/spec_accept_length": float(1.0 + num_accepted_tokens / num_drafts),
     }
 
 
@@ -1489,11 +1467,7 @@ class RayPPOTrainer:
                 with marked_timer("step", timing_raw):
                     # generate a batch
                     spec_decode_engine_stats = {}
-                    _rollout_cfg = self.config.actor_rollout_ref.rollout
-                    _spec_rollout = _rollout_cfg.name == "vllm" and (
-                        (_rollout_cfg.mtp.enable and _rollout_cfg.mtp.enable_rollout)
-                        or (_rollout_cfg.dflash.enable and _rollout_cfg.dflash.enable_rollout)
-                    )
+                    _spec_rollout = spec_decode_rollout_enabled(self.config.actor_rollout_ref.rollout)
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.llm_server_manager.start_profile()
