@@ -53,7 +53,7 @@ kl_loss_coef=0.0
 clip_ratio_low=0.2
 clip_ratio_high=0.28
 use_dynamic_bsz=True
-actor_ppo_max_token_len=${actor_ppo_max_token_len:-$((max_prompt_length + max_response_length))}
+actor_ppo_max_token_len=$(( (max_prompt_length + max_response_length) ))
 train_prompt_mini_bsz=${train_prompt_mini_bsz:-2}  # DEBUG
 actor_offload=${actor_offload:-False}
 loss_agg_mode="token-mean"
@@ -70,7 +70,7 @@ ACTOR_CONFIG="
     actor_rollout_ref.actor.use_dynamic_bsz=${use_dynamic_bsz} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_ppo_max_token_len} \
     actor_rollout_ref.actor.optim.lr=1e-6 \
-    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.05 \
+    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.2 \
     actor_rollout_ref.actor.optim.weight_decay=0.1 \
     actor_rollout_ref.actor.ppo_mini_batch_size=${train_prompt_mini_bsz} \
     actor_rollout_ref.actor.entropy_coeff=0 \
@@ -95,7 +95,7 @@ ACTOR_CONFIG="
     actor_rollout_ref.model.path=${MODEL_PATH} "
 
 # ===================================== Ref Config =====================================
-infer_ppo_max_token_len=${infer_ppo_max_token_len:-$((max_prompt_length + max_response_length))}
+infer_ppo_max_token_len=$(( (max_prompt_length + max_response_length) ))
 
 REF_CONFIG="
     actor_rollout_ref.ref.veomni.param_offload=True \
@@ -114,10 +114,11 @@ val_top_p=0.7
 ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.n=${n_resp_per_prompt} \
     actor_rollout_ref.rollout.free_cache_engine=True \
+    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=512 \
     actor_rollout_ref.rollout.calculate_log_probs=True \
     actor_rollout_ref.rollout.gpu_memory_utilization=0.80 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp} \
-    actor_rollout_ref.rollout.expert_parallel_size=${ep_size} \
+    actor_rollout_ref.rollout.expert_parallel_size=1 \
     actor_rollout_ref.rollout.enable_chunked_prefill=True \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
     actor_rollout_ref.rollout.enforce_eager=${enforce_eager} \
@@ -132,6 +133,7 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.val_kwargs.n=1 \
     actor_rollout_ref.rollout.name=${rollout_name} \
     actor_rollout_ref.rollout.mode=${rollout_mode} \
+    actor_rollout_ref.rollout.disable_log_stats=False \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${use_dynamic_bsz} \
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len}"
 
@@ -150,7 +152,7 @@ ALGORITHM_CONFIG="
 total_epochs=${total_epochs:-200}
 test_freq=${test_freq:-5}
 save_freq=${save_freq:--1}  # DEBUG
-total_rollout_steps=${total_rollout_steps:-$(( 512 * 100 ))}
+total_rollout_steps=${total_rollout_steps:-$(( train_prompt_mini_bsz * 4 * 10 ))}
 
 TRAINER_CONFIG="
     trainer.logger=[console,wandb] \
