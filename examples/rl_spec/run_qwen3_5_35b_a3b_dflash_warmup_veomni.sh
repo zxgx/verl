@@ -14,7 +14,7 @@ master_port=${MASTER_PORT:-29500}
 usp_size=${usp_size:-4}
 ep_size=${ep_size:-8}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_dflash_warmup}

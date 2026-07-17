@@ -4,19 +4,17 @@ set -xeuo pipefail
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
-dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B-DFlash}
-usp_size=${usp_size:-2}
+dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/drafter_warmup/qwen3_5_35b_a3b_dflash_ce/global_step_18744/dflash}
+usp_size=${usp_size:-8}
 ep_size=${ep_size:-8}
-nnodes=${nnodes:-1}
+nnodes=${nnodes:-4}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
-total_training_steps=${total_training_steps:-10}
-backend=fsdp2
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
+total_training_steps=${total_training_steps:-100}
 model_engine=veomni
-project_name=trial_debug
+project_name=geo3k_sync
 exp_name=qwen3_5_35b_a3b_dflash_ce_ce
-# default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
-default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
+default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -42,7 +40,7 @@ critic_warmup=0
 dflash_train=${dflash_train:-True}
 dflash_block_size=${dflash_block_size:-16}
 dflash_num_anchors=${dflash_num_anchors:-512}
-dflash_lr=${dflash_lr:-6e-4}
+dflash_lr=${dflash_lr:-3.5e-4}
 dflash_weight_decay=${dflash_weight_decay:-0.01}
 dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
 dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
@@ -50,6 +48,7 @@ dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
 dflash_loss_type=${dflash_loss_type:-ce}
 dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity:-token}
 dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data/Model =====================================
 train_files=$data_path/train.parquet
@@ -61,7 +60,7 @@ max_prompt_length=$((1024 * 2))
 max_response_length=$((1024 * 8))
 
 train_batch_size=128
-ppo_mini_batch_size=32
+ppo_mini_batch_size=16
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -101,6 +100,7 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.lr=$dflash_lr \
     actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
     actor_rollout_ref.model.dflash.kl_direction=$dflash_kl_direction \
+    actor_rollout_ref.model.dflash.e2e_tv_reduce_granularity=$dflash_e2e_tv_reduce_granularity \
     actor_rollout_ref.model.dflash.loss_backend=$dflash_loss_backend \
     actor_rollout_ref.model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens"
 # ---- end user-adjustable ----
@@ -109,6 +109,7 @@ DFLASH_CONFIG="
 # Actor model config
 ACTOR_CONFIG="
     actor_rollout_ref.actor.optim.lr=$actor_lr \
+    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.05 \
     actor_rollout_ref.model.path=$actor_model_path \
     actor_rollout_ref.model.use_remove_padding=$use_remove_padding \
     actor_rollout_ref.actor.use_kl_loss=$use_kl_loss \

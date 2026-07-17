@@ -2,80 +2,54 @@
 set -xeuo pipefail
 
 # ---- user-adjustable ----
-data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-raw-v2}
+data_dir=${data_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/reproduced-dflash-dataset-regen-qwen3_5_27b-thinking-v2}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
 
 nnodes=${nnodes:-1}
-node_rank=${RANK:-0}
-master_addr=${MASTER_ADDR:-localhost}
+node_rank=$ARNOLD_ID #${RANK:-0}
+master_addr=${ARNOLD_WORKER_0_HOST:-localhost}
 master_port=${MASTER_PORT:-29500}
-usp_size=${usp_size:-2}
+usp_size=${usp_size:-4}
+ep_size=${ep_size:-1}
+
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 
 project_name=${project_name:-trial_debug}
-exp_name=${exp_name:-qwen3_5_4b_mtp_warmup}
+exp_name=${exp_name:-qwen3_5_4b_mtp_sft}
+default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
-
-# ===================================== Debugging (Cursor / VS Code) =====================================
-debug=${debug:-0}
-if [ "$debug" = "1" ]; then
-    export VERL_DEBUGPY=1
-    export VERL_DEBUGPY_HOST=${VERL_DEBUGPY_HOST:-0.0.0.0}
-    export VERL_DEBUGPY_PORT=${VERL_DEBUGPY_PORT:-5678}
-    export VERL_DEBUGPY_RANK=${VERL_DEBUGPY_RANK:-0}
-fi
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # ===================================== Profiler =====================================
 # Enable with: profile=1 bash run_...sh
-#   profile_tool=torch (default) -> torch.profiler chrome traces (in-process, no wrapper)
-#   profile_tool=nsys            -> wraps torchrun in `nsys profile` with a cudaProfilerApi
-#                                   capture range driven by verl's start/stop_profile hooks
+#   torch.profiler chrome traces (in-process, no launcher wrapper).
 # Window is [profile_start, profile_end] training steps; only profile_ranks are captured.
+# Profile past warmup so the (finite, bucketed) set of kernel shapes has already
+# autotuned/compiled -- this captures steady-state step time, not one-off compile cost.
 profile=${profile:-0}
-profile_tool=${profile_tool:-torch}
-profile_start=${profile_start:-5}
-profile_end=${profile_end:-6}
-profile_contents=${profile_contents:-[cuda,cpu]}
+profile_start=${profile_start:-20}
+profile_end=${profile_end:-22}
+profile_contents=${profile_contents:-[cuda,cpu,stack]}
 profile_ranks=${profile_ranks:-[0]}
 PROFILER=()
-LAUNCH_PREFIX=()
 if [ "$profile" = "1" ]; then
     PROFILER=(
         trainer.profile_interval=[$profile_start,$profile_end]
         profiler.enable=True
         profiler.ranks=$profile_ranks
+        profiler.tool=torch
+        profiler.tool_config.torch.contents=$profile_contents
     )
-    if [ "$profile_tool" = "nsys" ]; then
-        nsys_out=${nsys_out:-logs/nsys_${exp_name}_$(date +%H%M%S)}
-        PROFILER+=(
-            profiler.tool=nsys
-            profiler.tool_config.nsys.discrete=False
-        )
-        # capture-range=cudaProfilerApi: nsys only records between the
-        # torch.cuda.profiler.start()/stop() calls verl issues at the steps above.
-        LAUNCH_PREFIX=(
-            nsys profile
-            --capture-range=cudaProfilerApi
-            --capture-range-end=stop
-            --trace=cuda,nvtx,cudnn,cublas,osrt
-            --cuda-memory-usage=true
-            --force-overwrite=true
-            --output="$nsys_out"
-        )
-    else
-        PROFILER+=(
-            profiler.tool=torch
-            profiler.tool_config.torch.contents=$profile_contents
-        )
-    fi
 fi
 
 # ===================================== MTP =====================================
 mtp_lr=${mtp_lr:-3.5e-5}
-mtp_weight_decay=${mtp_weight_decay:-0.0}
+mtp_weight_decay=${mtp_weight_decay:-0.01}
 mtp_loss_coef=${mtp_loss_coef:-1.0}
 mtp_loss_type=${mtp_loss_type:-e2e_tv}
 mtp_kl_direction=${mtp_kl_direction:-forward}
+mtp_e2e_tv_reduce_granularity=${mtp_e2e_tv_reduce_granularity:-token}
 mtp_loss_backend=${mtp_loss_backend:-triton}
 mtp_num_speculative_tokens=${mtp_num_speculative_tokens:-5}
 mtp_loss_decay_gamma=${mtp_loss_decay_gamma:-}
@@ -90,16 +64,16 @@ train_files="${train_files%,}]"
 
 messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
-max_length=${max_length:-4096}
-max_token_len_per_gpu=${max_token_len_per_gpu:-8192}
-train_batch_size=${train_batch_size:-256}
+max_length=${max_length:-65536}
+micro_batch_size_per_gpu=${micro_batch_size_per_gpu:-8}
+train_batch_size=${train_batch_size:-32}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
 lr_warmup_steps_ratio=${lr_warmup_steps_ratio:-0.03}
-total_epochs=${total_epochs:-1}
+total_epochs=${total_epochs:-6}
 total_training_steps=${total_training_steps:-10}
-save_freq=${save_freq:-200}
+save_freq=${save_freq:-1000}
 test_freq=${test_freq:--1}
 
 # MTP head config. enable_train=True + freeze_base=True => drafter-only SFT.
@@ -117,6 +91,7 @@ MTP_CONFIG=(
     model.mtp.method=mtp
     model.mtp.num_speculative_tokens=$mtp_num_speculative_tokens
     model.mtp.init_from_scratch=$mtp_from_scratch
+    model.mtp.e2e_tv_reduce_granularity=$mtp_e2e_tv_reduce_granularity
 )
 if [ -n "$mtp_loss_decay_gamma" ]; then
     MTP_CONFIG+=(model.mtp.loss_decay_gamma=$mtp_loss_decay_gamma)
@@ -127,11 +102,11 @@ DATA=(
     data.train_files="$train_files"
     data.val_files=null
     data.train_batch_size=$train_batch_size
+    data.micro_batch_size_per_gpu=$micro_batch_size_per_gpu
     data.train_max_samples=$train_max_samples
     data.pad_mode=no_padding
-    data.use_dynamic_bsz=True
+    data.use_dynamic_bsz=False
     data.max_length=$max_length
-    data.max_token_len_per_gpu=$max_token_len_per_gpu
     data.truncation=right
     data.messages_key=$messages_key
     data.enable_thinking_default=$enable_thinking_default
@@ -146,6 +121,7 @@ MODEL=(
     model.trust_remote_code=True
     model.use_remove_padding=True
     model.enable_gradient_checkpointing=False
+    +model.override_config.text_config.output_router_logits=True
 )
 
 ENGINE=(
@@ -155,8 +131,15 @@ ENGINE=(
     engine.optimizer_offload=False
     engine.enable_full_shard=True
     engine.ulysses_parallel_size=$usp_size
-    engine.expert_parallel_size=1
+    engine.expert_parallel_size=$ep_size
+    engine.seqlen_bucket_size=$seqlen_bucket_size
     engine.attn_implementation=flash_attention_2
+    engine.moe_implementation=fused_triton
+    engine.rms_norm_implementation=liger_kernel
+    engine.swiglu_mlp_implementation=liger_kernel
+    engine.rotary_pos_emb_implementation=liger_kernel
+    engine.cross_entropy_loss_implementation=liger_kernel
+    engine.load_balancing_loss_implementation=triton
     engine.mixed_precision=True
     optim.lr=$mtp_lr
     optim.weight_decay=$mtp_weight_decay
@@ -167,6 +150,7 @@ ENGINE=(
 
 TRAINER=(
     trainer.logger='["console","wandb"]'
+    trainer.default_local_dir=$default_local_dir
     trainer.project_name=$project_name
     trainer.experiment_name=$exp_name
     trainer.n_gpus_per_node=8
@@ -181,7 +165,7 @@ TRAINER=(
 start_time=$(date +%Y%m%d)_$(date +%H%M%S)
 mkdir -p logs
 
-"${LAUNCH_PREFIX[@]}" torchrun \
+torchrun \
     --nnodes=$nnodes \
     --node_rank=$node_rank \
     --nproc_per_node=8 \
@@ -194,4 +178,4 @@ mkdir -p logs
     "${ENGINE[@]}" \
     "${TRAINER[@]}" \
     "${PROFILER[@]}" \
-    "$@" 2>&1 | tee logs/qwen3_5-4b-mtp-warmup-${start_time}.log
+    "$@" 2>&1 | tee logs/qwen3_5-4b-mtp-sft-${start_time}.log

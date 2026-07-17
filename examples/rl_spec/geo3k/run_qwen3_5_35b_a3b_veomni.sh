@@ -5,18 +5,16 @@ set -xeuo pipefail
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-35B-A3B}
 
-usp_size=${usp_size:-2}
+usp_size=${usp_size:-8}
 ep_size=${ep_size:-8}
-nnodes=${nnodes:-1}
+nnodes=${nnodes:-4}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
-total_training_steps=${total_training_steps:-10}
-backend=fsdp2
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
+total_training_steps=${total_training_steps:-100}
 model_engine=veomni
-project_name=trial_debug
+project_name=geo3k_sync
 exp_name=qwen3_5_35b_a3b_baseline
-# default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
-default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
+default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 
 # ===================================== Algorithm =====================================
@@ -48,7 +46,7 @@ max_prompt_length=$((1024 * 2))
 max_response_length=$((1024 * 8))
 
 train_batch_size=128
-ppo_mini_batch_size=32
+ppo_mini_batch_size=16
 n_resp_per_prompt=8
 n_resp_per_prompt_val=1
 
@@ -57,7 +55,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$((1024 * 30))
-ppo_micro_batch_size_per_gpu=1
+ppo_micro_batch_size_per_gpu=8
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="
@@ -80,6 +78,7 @@ ACTOR_VEOMNI_CONFIG="
 # Actor model config
 ACTOR_CONFIG="
     actor_rollout_ref.actor.optim.lr=$actor_lr \
+    actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.05 \
     actor_rollout_ref.model.path=$actor_model_path \
     actor_rollout_ref.model.use_remove_padding=$use_remove_padding \
     actor_rollout_ref.actor.use_kl_loss=$use_kl_loss \

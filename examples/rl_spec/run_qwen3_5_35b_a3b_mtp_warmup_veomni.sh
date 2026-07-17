@@ -9,13 +9,14 @@ nnodes=${nnodes:-1}
 node_rank=$ARNOLD_ID #${RANK:-0}
 master_addr=${ARNOLD_WORKER_0_HOST:-localhost}
 master_port=${MASTER_PORT:-29500}
-usp_size=${usp_size:-8}
+usp_size=${usp_size:-4}
 ep_size=${ep_size:-8}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 
 project_name=${project_name:-trial_debug}
 exp_name=${exp_name:-qwen3_5_35b_a3b_mtp_warmup}
+default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 export VERL_SFT_LOGGING_LEVEL=INFO
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
@@ -65,7 +66,7 @@ messages_key=${messages_key:-messages}
 enable_thinking_default=${enable_thinking_default:-True}
 max_length=${max_length:-65536}
 micro_batch_size_per_gpu=${micro_batch_size_per_gpu:-8}
-train_batch_size=${train_batch_size:-256}
+train_batch_size=${train_batch_size:-32}
 train_max_samples=${train_max_samples:--1}
 
 # ===================================== Optim/Trainer =====================================
@@ -101,11 +102,11 @@ DATA=(
     data.train_files="$train_files"
     data.val_files=null
     data.train_batch_size=$train_batch_size
+    data.micro_batch_size_per_gpu=$micro_batch_size_per_gpu
     data.train_max_samples=$train_max_samples
     data.pad_mode=no_padding
     data.use_dynamic_bsz=False
     data.max_length=$max_length
-    data.micro_batch_size_per_gpu=$micro_batch_size_per_gpu
     data.truncation=right
     data.messages_key=$messages_key
     data.enable_thinking_default=$enable_thinking_default
@@ -149,6 +150,7 @@ ENGINE=(
 
 TRAINER=(
     trainer.logger='["console","wandb"]'
+    trainer.default_local_dir=$default_local_dir
     trainer.project_name=$project_name
     trainer.experiment_name=$exp_name
     trainer.n_gpus_per_node=8
