@@ -1,40 +1,22 @@
 #!/usr/bin/env bash
 set -xeuo pipefail
 
-# DFlash drafter + target RL co-training with the SYNCHRONOUS trainer (verl.trainer.main_ppo).
-# This is the sync-trainer counterpart of
-#   examples/rl_spec/geo3k/run_qwen3_5_4b_dflash_rl_fully_async_veomni.sh
-# and is derived from the target-only sync baseline
-#   examples/rl_spec/run_qwen3_5_4b_veomni.sh
-#
-# No code changes are required: the drafter co-training (behavior log-prob on the
-# actor old_log_prob pass, advantage reuse, vgrpo update) lives in trainer-agnostic
-# code, and RayPPOTrainer already drives the async vLLM server that implements the
-# DFlash speculative-decoding rollout.
-
 # ---- user-adjustable ----
 data_path=${data_path:-/mnt/hdfs/__MERLIN_USER_DIR__/datasets/geo3k}
 model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
 dflash_draft_path=${dflash_draft_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B-DFlash}
-
 usp_size=${usp_size:-2}
 ep_size=${ep_size:-1}
 nnodes=${nnodes:-1}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 total_training_steps=${total_training_steps:-10}
-backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
-exp_name=qwen3_5_4b_dflash_vgrpo_sync
+exp_name=qwen3_5_4b_dflash_vgrpo
 # default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
-
-# DFlash speculative decoding in the rollout runs on the async vLLM (v1) server, which
-# RayPPOTrainer uses by default (rollout.mode=async). Enable v1 + raw chat like the
-# fully-async co-training recipe.
-export VLLM_USE_V1=1
 
 # ===================================== Algorithm =====================================
 adv_estimator=grpo
@@ -55,14 +37,30 @@ gae_gamma=1.0
 gae_lam=0.95
 critic_warmup=0
 
+# ===================================== DFlash =====================================
+dflash_train=${dflash_train:-True}
+dflash_block_size=${dflash_block_size:-16}
+dflash_num_anchors=${dflash_num_anchors:-512}
+dflash_lr=${dflash_lr:-6e-4}
+dflash_weight_decay=${dflash_weight_decay:-0.01}
+dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
+dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
+dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
+dflash_attention_backend=${dflash_attention_backend:-flash_attn}
+dflash_loss_type=${dflash_loss_type:-vgrpo}
+dflash_vgrpo_agg_mode=${dflash_vgrpo_agg_mode:-token-mean} # "token-mean" or "seq-mean-token-mean"
+dflash_vgrpo_clip_low=${dflash_vgrpo_clip_low:-0.2}
+dflash_vgrpo_clip_high=${dflash_vgrpo_clip_high:-0.2}
+dflash_vgrpo_positive_advantage_only=${dflash_vgrpo_positive_advantage_only:-True}
+dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data/Model =====================================
 train_files=$data_path/train.parquet
 test_files=$data_path/test.parquet
 
 actor_model_path=$model_path
 
-max_prompt_length=$((1024 * 2))
-max_response_length=$((1024 * 4))
+max_prompt_length=$((1024 * 1))
+max_response_length=$((1024 * 2))
 
 train_batch_size=4
 ppo_mini_batch_size=2
@@ -91,6 +89,25 @@ ACTOR_VEOMNI_CONFIG="
     actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=liger_kernel \
     actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=liger_kernel \
     actor_rollout_ref.actor.veomni.load_balancing_loss_implementation=triton"
+
+# DFlash config
+DFLASH_CONFIG="
+    actor_rollout_ref.model.dflash.enable=True \
+    actor_rollout_ref.model.dflash.enable_train=$dflash_train \
+    actor_rollout_ref.model.dflash.enable_rollout=True \
+    actor_rollout_ref.model.dflash.draft_model_path=$dflash_draft_path \
+    actor_rollout_ref.model.dflash.block_size=$dflash_block_size \
+    actor_rollout_ref.model.dflash.num_anchors=$dflash_num_anchors \
+    actor_rollout_ref.model.dflash.loss_decay_gamma=$dflash_loss_decay_gamma \
+    actor_rollout_ref.model.dflash.weight_decay=$dflash_weight_decay \
+    actor_rollout_ref.model.dflash.lr=$dflash_lr \
+    actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
+    actor_rollout_ref.model.dflash.vgrpo_agg_mode=$dflash_vgrpo_agg_mode \
+    actor_rollout_ref.model.dflash.vgrpo_clip_low=$dflash_vgrpo_clip_low \
+    actor_rollout_ref.model.dflash.vgrpo_clip_high=$dflash_vgrpo_clip_high \
+    actor_rollout_ref.model.dflash.vgrpo_positive_advantage_only=$dflash_vgrpo_positive_advantage_only \
+    actor_rollout_ref.model.dflash.loss_backend=$dflash_loss_backend \
+    actor_rollout_ref.model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens"
 # ---- end user-adjustable ----
 
 # ---- no user adjustment needed below ----
@@ -111,70 +128,33 @@ ACTOR_CONFIG="
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$ppo_micro_batch_size_per_gpu"
 
 CONFIG_NAME=ppo_trainer
-ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG"
-
-# ===================================== DFlash (V-GRPO drafter co-training) =====================================
-dflash_train=${dflash_train:-True}
-dflash_block_size=${dflash_block_size:-16}
-dflash_num_anchors=${dflash_num_anchors:-512}
-dflash_lr=${dflash_lr:-6e-4}
-dflash_weight_decay=${dflash_weight_decay:-0.01}
-dflash_loss_decay_gamma=${dflash_loss_decay_gamma:-7.0}
-dflash_num_speculative_tokens=${dflash_num_speculative_tokens:-$((dflash_block_size - 1))}
-dflash_loss_type=${dflash_loss_type:-vgrpo}
-dflash_loss_backend=${dflash_loss_backend:-triton}
-dflash_vgrpo_agg_mode=${dflash_vgrpo_agg_mode:-token-mean} # "token-mean" or "seq-mean-token-mean"
-dflash_vgrpo_clip_low=${dflash_vgrpo_clip_low:-0.2}
-dflash_vgrpo_clip_high=${dflash_vgrpo_clip_high:-0.2}
-dflash_vgrpo_positive_advantage_only=${dflash_vgrpo_positive_advantage_only:-True}
-
-DFLASH_CONFIG="
-    actor_rollout_ref.model.dflash.enable=True \
-    actor_rollout_ref.model.dflash.enable_train=${dflash_train} \
-    actor_rollout_ref.model.dflash.enable_rollout=True \
-    actor_rollout_ref.model.dflash.draft_model_path=${dflash_draft_path} \
-    actor_rollout_ref.model.dflash.block_size=${dflash_block_size} \
-    actor_rollout_ref.model.dflash.num_anchors=${dflash_num_anchors} \
-    actor_rollout_ref.model.dflash.weight_decay=${dflash_weight_decay} \
-    actor_rollout_ref.model.dflash.loss_decay_gamma=${dflash_loss_decay_gamma} \
-    actor_rollout_ref.model.dflash.lr=${dflash_lr} \
-    actor_rollout_ref.model.dflash.loss_type=${dflash_loss_type} \
-    actor_rollout_ref.model.dflash.loss_backend=${dflash_loss_backend} \
-    actor_rollout_ref.model.dflash.vgrpo_agg_mode=${dflash_vgrpo_agg_mode} \
-    actor_rollout_ref.model.dflash.vgrpo_clip_low=${dflash_vgrpo_clip_low} \
-    actor_rollout_ref.model.dflash.vgrpo_clip_high=${dflash_vgrpo_clip_high} \
-    actor_rollout_ref.model.dflash.vgrpo_positive_advantage_only=${dflash_vgrpo_positive_advantage_only} \
-    actor_rollout_ref.model.dflash.num_speculative_tokens=${dflash_num_speculative_tokens}"
-
-ACTOR_CONFIG="$ACTOR_CONFIG $DFLASH_CONFIG"
+ACTOR_CONFIG="$ACTOR_CONFIG $ACTOR_VEOMNI_CONFIG $DFLASH_CONFIG"
 
 # ===================================== Inference =====================================
 rollout_name=vllm
-rollout_mode=async
 infer_tp=2
 infer_dp=1
 infer_ep=1
-gpu_memory_utilization=0.5
-dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
-dflash_attention_backend=${dflash_attention_backend:-flash_attn}
+gpu_memory_utilization=0.6
 
 ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.name=$rollout_name \
-    actor_rollout_ref.rollout.mode=$rollout_mode \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$infer_tp \
     actor_rollout_ref.rollout.data_parallel_size=$infer_dp \
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
+    actor_rollout_ref.rollout.disable_log_stats=False \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
-    actor_rollout_ref.rollout.enable_chunked_prefill=True \
-    actor_rollout_ref.rollout.max_num_batched_tokens=${dflash_max_num_batched_tokens} \
-    actor_rollout_ref.rollout.calculate_log_probs=True \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=${dflash_attention_backend}"
+    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
+
+DFLASH_ROLLOUT_CONFIG="
+    actor_rollout_ref.rollout.max_num_batched_tokens=$dflash_max_num_batched_tokens \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend"
+ROLLOUT_CONFIG="$ROLLOUT_CONFIG $DFLASH_ROLLOUT_CONFIG"
 ########################### parameter arrays ###########################
 
 CONFIG=(
@@ -208,9 +188,10 @@ TRAINER=(
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
-    trainer.log_val_generations=100
+    trainer.log_rollout_generations=10
+    trainer.log_val_generations=20
     trainer.save_freq=-1
-    trainer.test_freq=10
+    trainer.test_freq=5
     trainer.total_epochs=10
     trainer.total_training_steps=$total_training_steps
 )
@@ -230,4 +211,4 @@ python -m verl.trainer.main_ppo \
     "${DATA[@]}" \
     "${TRAINER[@]}" \
     "${EXTRA[@]}" \
-    "$@" 2>&1 | tee logs/qwen3_5-4b-dflash-vgrpo-sync-${start_time}.log
+    "$@" 2>&1 | tee logs/qwen3_5-4b-dflash-vgrpo-${start_time}.log

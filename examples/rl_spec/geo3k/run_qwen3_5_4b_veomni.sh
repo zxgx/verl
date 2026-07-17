@@ -9,9 +9,8 @@ usp_size=${usp_size:-2}
 ep_size=${ep_size:-1}
 nnodes=${nnodes:-1}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 total_training_steps=${total_training_steps:-10}
-backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
 exp_name=qwen3_5_4b_baseline
@@ -44,8 +43,8 @@ test_files=$data_path/test.parquet
 
 actor_model_path=$model_path
 
-max_prompt_length=$((1024 * 2))
-max_response_length=$((1024 * 4))
+max_prompt_length=$((1024 * 1))
+max_response_length=$((1024 * 2))
 
 train_batch_size=4
 ppo_mini_batch_size=2
@@ -109,6 +108,7 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.data_parallel_size=$infer_dp \
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
+    actor_rollout_ref.rollout.disable_log_stats=False \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
@@ -148,9 +148,10 @@ TRAINER=(
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
-    trainer.log_val_generations=100
+    trainer.log_rollout_generations=10
+    trainer.log_val_generations=20
     trainer.save_freq=-1
-    trainer.test_freq=10
+    trainer.test_freq=5
     trainer.total_epochs=10
     trainer.total_training_steps=$total_training_steps
 )

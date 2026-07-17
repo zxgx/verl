@@ -9,12 +9,11 @@ usp_size=${usp_size:-2}
 ep_size=${ep_size:-1}
 nnodes=${nnodes:-1}
 
-seqlen_bucket_size=${seqlen_bucket_size:-4096}
+seqlen_bucket_size=${seqlen_bucket_size:-1024}
 total_training_steps=${total_training_steps:-10}
-backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
-exp_name=qwen3_5_4b_dflash_debug
+exp_name=qwen3_5_4b_dflash
 # default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
@@ -50,6 +49,7 @@ dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
 dflash_loss_type=${dflash_loss_type:-ce}
 dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity:-token}
 dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data/Model =====================================
 train_files=$data_path/train.parquet
@@ -101,6 +101,7 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.lr=$dflash_lr \
     actor_rollout_ref.model.dflash.loss_type=$dflash_loss_type \
     actor_rollout_ref.model.dflash.kl_direction=$dflash_kl_direction \
+    actor_rollout_ref.model.dflash.e2e_tv_reduce_granularity=$dflash_e2e_tv_reduce_granularity \
     actor_rollout_ref.model.dflash.loss_backend=$dflash_loss_backend \
     actor_rollout_ref.model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens"
 # ---- end user-adjustable ----
@@ -138,6 +139,7 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.data_parallel_size=$infer_dp \
     actor_rollout_ref.rollout.expert_parallel_size=$infer_ep \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
+    actor_rollout_ref.rollout.disable_log_stats=False \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
@@ -147,7 +149,6 @@ ROLLOUT_CONFIG="
 
 DFLASH_ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.max_num_batched_tokens=$dflash_max_num_batched_tokens \
-    actor_rollout_ref.rollout.disable_log_stats=False \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend"
 ROLLOUT_CONFIG="$ROLLOUT_CONFIG $DFLASH_ROLLOUT_CONFIG"
 ########################### parameter arrays ###########################
@@ -183,9 +184,10 @@ TRAINER=(
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
-    trainer.log_val_generations=100
+    trainer.log_rollout_generations=10
+    trainer.log_val_generations=20
     trainer.save_freq=-1
-    trainer.test_freq=10
+    trainer.test_freq=5
     trainer.total_epochs=10
     trainer.total_training_steps=$total_training_steps
 )

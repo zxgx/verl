@@ -69,7 +69,7 @@ from verl.utils.py_functional import rename_dict
 from verl.utils.rollout_skip import RolloutSkip
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.utils.tracking import AsyncGenerationsLogger, ValidationGenerationsLogger
 from verl.workers.config import DistillationConfig, EngineConfig
 from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
@@ -282,6 +282,18 @@ def compute_advantage(
     return data
 
 
+# Per-sample columns logged for generation tables (validation and training rollouts). Each
+# trajectory is logged both as clean text (special tokens stripped) and as a text view that
+# preserves special tokens (``<bos>``/``<eos>``/chat markers, ...).
+GENERATION_COLUMN_NAMES = (
+    "input",
+    "output",
+    "score",
+    "input_with_special_tokens",
+    "output_with_special_tokens",
+)
+
+
 @deprecated(
     "main_ppo.py is deprecated, and wil be replaced by main_ppo_sync.py in v0.8.0, please use main_ppo_sync.py instead."
 )
@@ -354,6 +366,10 @@ class RayPPOTrainer:
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
         )
+        # Asynchronous logger for training rollout trajectories. Uploading to the tracking
+        # backend (e.g. wandb) happens on a background daemon thread so it does not add to the
+        # training step time. Created lazily in ``fit`` once the guarding config is checked.
+        self.async_rollout_generations_logger = None
 
         # if ref_in_actor is True, the reference policy will be actor without lora applied
         lora_rank = config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
@@ -516,6 +532,11 @@ class RayPPOTrainer:
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
 
+    def _shutdown_async_loggers(self):
+        """Flush and stop background trajectory loggers so no queued uploads are lost."""
+        if self.async_rollout_generations_logger is not None:
+            self.async_rollout_generations_logger.finish()
+
     def _log_rollout_data(
         self, batch: DataProto, reward_extra_infos_dict: dict, timing_raw: dict, rollout_data_dir: str
     ):
@@ -550,8 +571,15 @@ class RayPPOTrainer:
                 dump_path=rollout_data_dir,
             )
 
-    def _maybe_log_val_generations(self, inputs, outputs, scores):
-        """Log a table of validation samples to the configured logger (wandb or swanlab)"""
+    def _maybe_log_val_generations(
+        self, inputs, outputs, scores, inputs_with_special=None, outputs_with_special=None
+    ):
+        """Log a table of validation samples to the configured logger (wandb or swanlab).
+
+        In addition to the clean (input, output, score) triple, each sample carries a text view
+        that preserves special tokens when ``inputs_with_special`` / ``outputs_with_special`` are
+        provided.
+        """
 
         generations_to_log = self.config.trainer.log_val_generations
 
@@ -560,8 +588,15 @@ class RayPPOTrainer:
 
         import numpy as np
 
-        # Create tuples of (input, output, score) and sort by input text
-        samples = list(zip(inputs, outputs, scores, strict=True))
+        if inputs_with_special is None:
+            inputs_with_special = [""] * len(inputs)
+        if outputs_with_special is None:
+            outputs_with_special = [""] * len(outputs)
+
+        # Create tuples matching GENERATION_COLUMN_NAMES and sort by input text
+        samples = list(
+            zip(inputs, outputs, scores, inputs_with_special, outputs_with_special, strict=True)
+        )
         samples.sort(key=lambda x: x[0])  # Sort by input text
 
         # Use fixed random seed for deterministic shuffling
@@ -572,7 +607,71 @@ class RayPPOTrainer:
         samples = samples[:generations_to_log]
 
         # Log to each configured logger
-        self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
+        self.validation_generations_logger.log(
+            self.config.trainer.logger, samples, self.global_steps, column_names=GENERATION_COLUMN_NAMES
+        )
+
+    def _decode_keeping_special_tokens(self, token_ids, attention_mask):
+        """Decode each row keeping special tokens (``<bos>``/``<eos>``/chat markers, ...).
+
+        The attention mask is used to strip padding first, so the resulting text preserves the
+        real special tokens without the padding noise (and avoids the pad-token vs eos-token
+        ambiguity when the two share an id).
+        """
+        texts = []
+        for ids, mask in zip(token_ids, attention_mask, strict=True):
+            valid_ids = ids[mask.bool()]
+            texts.append(self.tokenizer.decode(valid_ids, skip_special_tokens=False))
+        return texts
+
+    def _maybe_log_rollout_generations(self, batch: DataProto, timing_raw: dict):
+        """Asynchronously log a sample of training rollout trajectories to the tracking backend.
+
+        Each logged trajectory carries both the clean text (special tokens stripped) and a
+        ``*_with_special_tokens`` view that preserves ``<bos>``/``<eos>``/chat markers. Only the
+        sampled trajectories are decoded on the main thread (cheap); the actual upload to
+        wandb/etc. is offloaded to a background daemon thread so it does not increase step time.
+        Guarded by ``trainer.log_rollout_generations`` (0 disables).
+        """
+        generations_to_log = self.config.trainer.get("log_rollout_generations", 0)
+        if not generations_to_log:
+            return
+
+        if self.async_rollout_generations_logger is None:
+            self.async_rollout_generations_logger = AsyncGenerationsLogger(
+                loggers=self.config.trainer.logger,
+                project_name=self.config.trainer.project_name,
+                experiment_name=self.config.trainer.experiment_name,
+                log_key="train/rollout_generations",
+                column_names=GENERATION_COLUMN_NAMES,
+            )
+
+        with marked_timer("log_rollout_generations", timing_raw, color="green"):
+            batch_size = len(batch.batch["responses"])
+            num_to_log = min(generations_to_log, batch_size)
+            # Deterministic per-step sampling so logged trajectories are reproducible.
+            rng = np.random.RandomState(self.global_steps)
+            indices = sorted(rng.choice(batch_size, size=num_to_log, replace=False).tolist())
+
+            prompts = batch.batch["prompts"][indices]
+            responses = batch.batch["responses"][indices]
+            inputs = self.tokenizer.batch_decode(prompts, skip_special_tokens=True)
+            outputs = self.tokenizer.batch_decode(responses, skip_special_tokens=True)
+            scores = batch.batch["token_level_scores"][indices].sum(-1).cpu().tolist()
+
+            # Text view that keeps special tokens, using the attention mask to drop padding.
+            prompt_len = prompts.shape[1]
+            response_len = responses.shape[1]
+            attention_mask = batch.batch["attention_mask"][indices]
+            inputs_with_special = self._decode_keeping_special_tokens(prompts, attention_mask[:, :prompt_len])
+            outputs_with_special = self._decode_keeping_special_tokens(responses, attention_mask[:, -response_len:])
+
+            samples = list(
+                zip(inputs, outputs, scores, inputs_with_special, outputs_with_special, strict=True)
+            )
+
+        # Non-blocking hand-off to the background thread.
+        self.async_rollout_generations_logger.log(samples, self.global_steps)
 
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
         reward_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
@@ -605,6 +704,8 @@ class RayPPOTrainer:
         # Lists to collect samples for the table
         sample_inputs = []
         sample_outputs = []
+        sample_inputs_with_special = []
+        sample_outputs_with_special = []
         sample_gts = []
         sample_scores = []
         sample_turns = []
@@ -669,10 +770,22 @@ class RayPPOTrainer:
 
             # Store original inputs
             input_ids = test_batch.batch["prompts"]
-            # TODO: Can we keep special tokens except for padding tokens?
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
+
+            # Text views that keep special tokens (padding stripped via the attention mask).
+            prompt_len = input_ids.shape[1]
+            response_len = test_batch.batch["responses"].shape[1]
+            attention_mask = test_batch.batch["attention_mask"]
+            sample_inputs_with_special.extend(
+                self._decode_keeping_special_tokens(input_ids, attention_mask[:, :prompt_len])
+            )
+            sample_outputs_with_special.extend(
+                self._decode_keeping_special_tokens(
+                    test_batch.batch["responses"], attention_mask[:, -response_len:]
+                )
+            )
 
             # evaluate using reward_function
             reward_tensor, reward_extra_info = extract_reward(test_batch)
@@ -695,7 +808,13 @@ class RayPPOTrainer:
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
 
-        self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
+        self._maybe_log_val_generations(
+            inputs=sample_inputs,
+            outputs=sample_outputs,
+            scores=sample_scores,
+            inputs_with_special=sample_inputs_with_special,
+            outputs_with_special=sample_outputs_with_special,
+        )
 
         # dump generations
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
@@ -1412,6 +1531,7 @@ class RayPPOTrainer:
             logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 self._shutdown_dump_executor()
+                self._shutdown_async_loggers()
                 return
 
         if self.config.actor_rollout_ref.rollout.skip.get("enable", False):
@@ -1705,6 +1825,9 @@ class RayPPOTrainer:
                     if rollout_data_dir:
                         self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
 
+                    # Asynchronously log a sample of rollout trajectories to wandb (if enabled)
+                    self._maybe_log_rollout_generations(batch, timing_raw)
+
                 # validate
                 if self.config.trainer.test_freq > 0 and (
                     is_last_step or self.global_steps % self.config.trainer.test_freq == 0
@@ -1782,6 +1905,7 @@ class RayPPOTrainer:
                     if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     self._shutdown_dump_executor()
+                    self._shutdown_async_loggers()
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return
@@ -1794,3 +1918,4 @@ class RayPPOTrainer:
 
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        self._shutdown_async_loggers()

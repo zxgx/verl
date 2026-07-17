@@ -927,6 +927,7 @@ trainer:
   - console
   - wandb
   log_val_generations: 0
+  log_rollout_generations: 0
   rollout_data_dir: null
   validation_data_dir: null
   nnodes: 1

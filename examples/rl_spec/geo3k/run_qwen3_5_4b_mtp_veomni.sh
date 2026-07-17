@@ -7,7 +7,6 @@ model_path=${model_path:-/mnt/hdfs/__MERLIN_USER_DIR__/hf_models/Qwen3.5-4B}
 usp_size=${usp_size:-2}
 nnodes=${nnodes:-1}
 
-backend=fsdp2
 model_engine=veomni
 project_name=trial_debug
 exp_name=qwen3_5_4b_mtp_debug
