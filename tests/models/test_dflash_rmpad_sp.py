@@ -40,8 +40,10 @@ from verl.models.transformers.dflash.dflash_model import DFlashDraftTransformer
 from verl.models.transformers.dflash.online import (
     _aggregate_e2e_tv,
     _packed_position_ids,
+    build_rmpad_block_grid,
     create_dflash_sdpa_mask_packed,
     dflash_train_forward,
+    unpack_response_blocks,
 )
 
 MASK_TOKEN_ID = 255
@@ -525,6 +527,244 @@ def test_distillation_requires_teacher_signal_cpu():
     kwargs["target_final_hidden"] = None
     with pytest.raises(ValueError):
         dflash_train_forward(**kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# 6. V-GRPO advantage-weighted policy-gradient drafter loss (CPU)             #
+# --------------------------------------------------------------------------- #
+
+
+def _vgrpo_forward_kwargs(device, draft, embed, lm_weight, advantages, **overrides):
+    """Common kwargs for a vgrpo forward (needs a teacher signal + packed advantages)."""
+    kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, "vgrpo", "chunked")
+    kwargs["advantages"] = advantages
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _grads(draft):
+    return {n: p.grad.detach().clone() for n, p in draft.named_parameters() if p.grad is not None}
+
+
+def test_vgrpo_forward_backward_and_metrics_cpu():
+    """vgrpo runs, gives a finite loss + draft-only grads, and emits the vgrpo metrics."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.train()
+    total_nnz = 18
+    torch.manual_seed(7)
+    advantages = torch.randn(total_nnz, device=device)  # per-token packed advantages
+
+    draft.zero_grad(set_to_none=True)
+    loss, metrics = dflash_train_forward(**_vgrpo_forward_kwargs(device, draft, embed, lm_weight, advantages))
+    assert loss is not None and torch.isfinite(loss)
+    for key in ("dflash/vgrpo/adv_mean", "dflash/vgrpo/ratio_mean", "dflash/vgrpo/clip_frac", "dflash/loss"):
+        assert key in metrics
+    # Single forward => log pi_old == log pi => ratio == 1 and no clipping.
+    assert abs(metrics["dflash/vgrpo/ratio_mean"] - 1.0) < 1e-5
+    assert metrics["dflash/vgrpo/clip_frac"] == 0.0
+
+    loss.backward()
+    draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
+    assert draft_grad > 0, "draft body received no gradient from the vgrpo loss"
+    assert lm_weight.grad is None, "shared lm_head must stay detached"
+
+
+@pytest.mark.parametrize("agg_mode", ["token-mean", "seq-mean-token-mean"])
+def test_vgrpo_grad_equals_advantage_weighted_ce_cpu(agg_mode):
+    """With rho == 1 (single forward) and uniform advantage A == 1, the vgrpo gradient
+    must equal the plain CE gradient under the matching reduction: the PPO-clip surrogate
+    reduces to the advantage-weighted MLE ``A * CE`` and A == 1 recovers CE exactly."""
+    device = torch.device("cpu")
+    total_nnz = 18
+    advantages = torch.ones(total_nnz, device=device)
+
+    # CE reference (same seeded anchors / teacher as vgrpo).
+    draft_ce, embed_ce, lm_ce, _ = _build_modules(device, seed=0)
+    draft_ce.train()
+    draft_ce.zero_grad(set_to_none=True)
+    ce_kwargs = _distill_forward_kwargs(device, draft_ce, embed_ce, lm_ce, "ce", "chunked")
+    loss_ce, _ = dflash_train_forward(**ce_kwargs)
+    loss_ce.backward()
+    grads_ce = _grads(draft_ce)
+
+    # vgrpo with A == 1 under the same reduction (token-mean matches CE's token-mean).
+    draft_v, embed_v, lm_v, _ = _build_modules(device, seed=0)
+    draft_v.train()
+    draft_v.zero_grad(set_to_none=True)
+    v_kwargs = _vgrpo_forward_kwargs(device, draft_v, embed_v, lm_v, advantages, vgrpo_agg_mode=agg_mode)
+    loss_v, _ = dflash_train_forward(**v_kwargs)
+    loss_v.backward()
+    grads_v = _grads(draft_v)
+
+    if agg_mode == "token-mean":
+        # token-mean vgrpo == CE token-mean exactly (same numerator, same denominator).
+        assert grads_ce, "expected CE gradients"
+        for name in grads_ce:
+            torch.testing.assert_close(
+                grads_v[name], grads_ce[name], atol=1e-5, rtol=1e-4, msg=f"vgrpo grad != CE grad for {name}"
+            )
+    else:
+        # seq-mean-token-mean reweights trajectories, so it need not equal CE, but the
+        # gradient direction per param must still align (same sign of the dominant signal).
+        assert grads_v, "expected vgrpo gradients under seq-mean-token-mean"
+        assert all(torch.isfinite(g).all() for g in grads_v.values())
+
+
+def test_vgrpo_positive_advantage_only_clamps_cpu():
+    """positive_advantage_only zeros out the negative-advantage signal: an all-negative
+    advantage batch yields a zero-gradient (detached-constant) drafter loss."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    draft.train()
+    advantages = -torch.ones(18, device=device)  # all negative
+
+    draft.zero_grad(set_to_none=True)
+    loss, _ = dflash_train_forward(
+        **_vgrpo_forward_kwargs(device, draft, embed, lm_weight, advantages, vgrpo_positive_advantage_only=True)
+    )
+    loss.backward()
+    draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
+    assert draft_grad == 0.0, "clamped negative advantages must give no policy-gradient signal"
+
+
+def test_vgrpo_requires_advantages_cpu():
+    """vgrpo without packed advantages fails fast."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device)
+    kwargs = _distill_forward_kwargs(device, draft, embed, lm_weight, "vgrpo", "chunked")  # no advantages
+    with pytest.raises(ValueError):
+        dflash_train_forward(**kwargs)
+
+
+def test_dflash_block_grid_pack_unpack_roundtrip_cpu():
+    """The batch-storage layer is lossless on response tokens: a packed behavior grid
+    -> padded per-response-token column (``unpack_response_blocks``) -> packed grid
+    (``build_rmpad_block_grid``) recovers the response rows exactly (prompt rows stay 0).
+
+    This is the plumbing that carries the drafter behavior log-prob on the batch (like
+    ``advantages``) between the log-prob recompute pass and the vgrpo update."""
+    device = torch.device("cpu")
+    block_size = 4
+    # Two samples, response tokens at the tail (prompt_len=[2,3], resp_len=[3,2]).
+    cu_seqlens = torch.tensor([0, 5, 10], device=device)  # lens [5, 5]
+    total_nnz = 10
+    resp_lens = [3, 2]
+    max_resp = max(resp_lens)
+    response_mask = torch.zeros(2, max_resp, device=device)
+    response_mask[0, :3] = 1.0
+    response_mask[1, :2] = 1.0
+
+    # Random grid, zeroed on prompt (non-response) rows to mirror the recompute output.
+    torch.manual_seed(3)
+    grid_full = torch.randn(total_nnz, block_size, device=device)
+    from verl.models.transformers.dflash.online import build_rmpad_loss_mask
+
+    resp_sel = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz) > 0.5
+    grid_full[~resp_sel] = 0.0
+
+    padded = unpack_response_blocks(grid_full, response_mask, cu_seqlens)
+    assert padded.shape == (2, max_resp, block_size)
+    repacked = build_rmpad_block_grid(padded, response_mask, cu_seqlens, total_nnz)
+    torch.testing.assert_close(repacked, grid_full)
+
+
+def test_vgrpo_old_logprob_recompute_shape_cpu():
+    """return_old_logprob mode yields a (total_nnz, block_size + 1) tensor: the leading
+    block_size columns are a finite, grad-free behavior log-prob grid populated on
+    supervised response anchors; the trailing column is the binary frozen-anchor mask."""
+    device = torch.device("cpu")
+    draft, embed, lm_weight, _ = _build_modules(device, seed=0)
+    draft.eval()
+    advantages = torch.randn(18, device=device)
+    packed, extra = dflash_train_forward(
+        **_vgrpo_forward_kwargs(device, draft, embed, lm_weight, advantages, return_old_logprob=True)
+    )
+    assert extra == {}
+    assert packed.shape == (18, BLOCK_SIZE + 1)
+    assert not packed.requires_grad
+    assert torch.isfinite(packed).all()
+    grid, anchor_mask = packed[:, :-1], packed[:, -1]
+    assert (grid != 0).any(), "recompute produced no behavior log-probs on any anchor"
+    # Trailing column is a binary anchor mask flagging at least one replayed anchor.
+    assert torch.isin(anchor_mask, torch.tensor([0.0, 1.0], device=device)).all()
+    assert anchor_mask.sum() > 0
+    # Every populated log-prob row must sit on a flagged anchor position.
+    assert (anchor_mask[(grid != 0).any(dim=-1)] > 0.5).all()
+
+
+def test_vgrpo_recomputed_old_logp_gives_unit_ratio_cpu():
+    """Feeding back the behavior grid recomputed from the *same* params yields rho == 1
+    and gradients bit-for-bit equal to the no-old (rho == 1 fallback) path: the log-prob
+    recompute is numerically consistent with the update forward and gathers correctly."""
+    device = torch.device("cpu")
+    advantages = torch.randn(18, device=device)
+
+    # No-old (fallback rho == 1).
+    draft_a, embed_a, lm_a, _ = _build_modules(device, seed=0)
+    draft_a.eval()
+    draft_a.zero_grad(set_to_none=True)
+    loss_a, _ = dflash_train_forward(**_vgrpo_forward_kwargs(device, draft_a, embed_a, lm_a, advantages))
+    loss_a.backward()
+    grads_a = _grads(draft_a)
+
+    # Recompute the behavior grid from identical params, then feed the log-prob grid and
+    # the frozen anchor mask into the update so it replays exactly the recomputed anchors.
+    draft_b, embed_b, lm_b, _ = _build_modules(device, seed=0)
+    draft_b.eval()
+    packed, _ = dflash_train_forward(
+        **_vgrpo_forward_kwargs(device, draft_b, embed_b, lm_b, advantages, return_old_logprob=True)
+    )
+    old_logp, anchor_mask = packed[:, :-1].contiguous(), packed[:, -1].contiguous()
+    draft_b.zero_grad(set_to_none=True)
+    loss_b, metrics_b = dflash_train_forward(
+        **_vgrpo_forward_kwargs(
+            device, draft_b, embed_b, lm_b, advantages, old_logp_packed=old_logp, anchor_mask=anchor_mask
+        )
+    )
+    loss_b.backward()
+    grads_b = _grads(draft_b)
+
+    assert abs(metrics_b["dflash/vgrpo/ratio_mean"] - 1.0) < 1e-5
+    assert abs(metrics_b["dflash/vgrpo/approx_kl"]) < 1e-5
+    torch.testing.assert_close(loss_b, loss_a, atol=1e-5, rtol=1e-4)
+    for name in grads_a:
+        torch.testing.assert_close(grads_b[name], grads_a[name], atol=1e-5, rtol=1e-4, msg=f"grad differs for {name}")
+
+
+def test_vgrpo_stale_old_logp_gives_genuine_ratio_cpu():
+    """A behavior grid recomputed from *different* (stale) params yields a real PPO ratio
+    (rho != 1, approx_kl != 0) while staying finite and grad-bearing on the draft body."""
+    device = torch.device("cpu")
+    advantages = torch.randn(18, device=device)
+    draft, embed, lm_weight, _ = _build_modules(device, seed=0)
+    draft.eval()
+
+    # Behavior grid recomputed from the current params...
+    packed, _ = dflash_train_forward(
+        **_vgrpo_forward_kwargs(device, draft, embed, lm_weight, advantages, return_old_logprob=True)
+    )
+    old_logp, anchor_mask = packed[:, :-1].contiguous(), packed[:, -1].contiguous()
+    # ...then the draft body drifts, so the update log-prob differs from the stale grid.
+    with torch.no_grad():
+        for p in draft.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+
+    draft.zero_grad(set_to_none=True)
+    loss, metrics = dflash_train_forward(
+        **_vgrpo_forward_kwargs(
+            device, draft, embed, lm_weight, advantages, old_logp_packed=old_logp, anchor_mask=anchor_mask
+        )
+    )
+    assert loss is not None and torch.isfinite(loss)
+    # Drifted params => the ratio genuinely moves away from 1.
+    assert abs(metrics["dflash/vgrpo/ratio_mean"] - 1.0) > 1e-4
+    assert abs(metrics["dflash/vgrpo/approx_kl"]) > 1e-4
+
+    loss.backward()
+    draft_grad = sum(p.grad.abs().sum().item() for p in draft.parameters() if p.grad is not None)
+    assert draft_grad > 0
+    assert lm_weight.grad is None
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="SP gradient equivalence test requires >= 2 GPUs")

@@ -282,6 +282,9 @@ class VeOmniEngine(FSDPEngine):
             and self.dflash_config.enable_train
             and not self.engine_config.forward_only
         )
+        # Toggled on only for the dedicated behavior-log-prob pass so the (forward-only)
+        # log-prob path recomputes the drafter's ``old_log_prob`` for the vgrpo ratio.
+        self._dflash_compute_old_logp = False
         # The draft is "present" on this engine (built + streamed to the rollout
         # drafter) whenever it is trained OR used by the rollout. Frozen mode
         # (enable_rollout=True, enable_train=False) builds + syncs the warm-started
@@ -1211,7 +1214,13 @@ class EngineEvalModeCtx(BaseEngineCtx):
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
         if hasattr(self.engine.module, "_dflash_active"):
-            self.engine.module._dflash_active = False
+            # The draft branch stays off for a plain log-prob recompute, but is turned on
+            # when ``_dflash_compute_old_logp`` is set (vgrpo drafter) so the drafter's
+            # behavior ``old_log_prob`` rides this same forward-only actor pass that
+            # recomputes the base old log-prob -- no dedicated second forward.
+            self.engine.module._dflash_active = self.engine._dflash_train_enabled and getattr(
+                self.engine, "_dflash_compute_old_logp", False
+            )
         if hasattr(self.engine.module, "_mtp_active"):
             self.engine.module._mtp_active = False
         self.engine.module.train()
@@ -1377,8 +1386,9 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # DFlash: hand the patched base forward the packed per-sample inputs it
         # needs (the draft branch reads them off the module). Capture hooks
         # installed by the patch collect the base hidden states during forward,
-        # so no output_hidden_states plumbing is required here. Only active inside
-        # the training context (compute_log_prob runs with _dflash_active=False).
+        # so no output_hidden_states plumbing is required here. Active during
+        # training (update) and during the vgrpo behavior-log-prob recompute that
+        # piggybacks on the forward-only actor log-prob pass.
         if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):
             self._set_dflash_inputs(micro_batch, output_args)
 
@@ -1473,6 +1483,46 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
                 pos_vals = pos_vals[0]
             position_ids_flat = pos_vals.reshape(-1)
 
+        # The V-GRPO draft loss reuses the base RL rollout's group-relative advantage,
+        # so pack the per-token advantage (aligned to the full pre-SP-slice sequence)
+        # when it is both available and needed by the configured loss. The behavior
+        # log-prob recompute (``compute_old_logp``) only needs -CE, so advantages are
+        # not required on that forward-only pass.
+        compute_old_logp = getattr(self, "_dflash_compute_old_logp", False)
+        is_vgrpo = getattr(self.module, "_dflash_cfg", None) is not None and getattr(
+            self.module._dflash_cfg, "loss_type", "ce"
+        ) == "vgrpo"
+        advantages_flat = None
+        if is_vgrpo and not compute_old_logp:
+            advantages = micro_batch.get("advantages", None)
+            if advantages is None or response_mask is None:
+                raise RuntimeError(
+                    "DFlash loss_type='vgrpo' requires 'advantages' and 'response_mask' in the micro-batch."
+                )
+            from verl.models.transformers.dflash import build_rmpad_advantages
+
+            advantages_flat = build_rmpad_advantages(
+                advantages, response_mask, cu_seqlens, input_ids_flat.numel()
+            )
+
+        # For the update, reconstruct the sequence-aligned behavior tensor recomputed on the
+        # actor log-prob pass -- carried per-response-token like ``advantages`` -- into
+        # packed (total_nnz, block_size + 1): [:, :-1] is the behavior log-prob grid, [:, -1]
+        # is the frozen anchor mask replayed so both passes evaluate the same anchors.
+        # Absent for the first step / non-vgrpo, so the vgrpo ratio degenerates to 1.
+        old_logp_flat = None
+        anchor_mask_flat = None
+        if is_vgrpo and not compute_old_logp:
+            old_logp_padded = micro_batch.get("dflash_old_log_prob", None)
+            if old_logp_padded is not None and response_mask is not None:
+                from verl.models.transformers.dflash import build_rmpad_block_grid
+
+                packed = build_rmpad_block_grid(
+                    old_logp_padded, response_mask, cu_seqlens, input_ids_flat.numel()
+                )
+                old_logp_flat = packed[:, :-1].contiguous()
+                anchor_mask_flat = packed[:, -1].contiguous()
+
         sp_size = self.ulysses_sequence_parallel_size
         sp_group = self.ulysses_parallel_group
         sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
@@ -1481,6 +1531,10 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             "input_ids": input_ids_flat,
             "cu_seqlens": cu_seqlens,
             "loss_mask": loss_mask_flat,
+            "advantages": advantages_flat,
+            "old_logp": old_logp_flat,
+            "anchor_mask": anchor_mask_flat,
+            "return_old_logprob": compute_old_logp,
             "position_ids": position_ids_flat,
             "pad_size": output_args.get("pad_size", 0),
             "sp_group": sp_group,

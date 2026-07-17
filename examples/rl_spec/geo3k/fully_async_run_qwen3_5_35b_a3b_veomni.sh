@@ -152,7 +152,7 @@ ALGORITHM_CONFIG="
 total_epochs=${total_epochs:-200}
 test_freq=${test_freq:-10}
 save_freq=${save_freq:--1}  # DEBUG
-total_rollout_steps=${total_rollout_steps:-$(( 64 * 100 ))}
+total_rollout_steps=${total_rollout_steps:-$(( 16 * 2 * 4 * 100 ))}
 
 TRAINER_CONFIG="
     trainer.logger=[console,wandb] \
@@ -186,7 +186,7 @@ REWARD_MODEL_CONFIG="
 # ===================================== Async Training =====================================
 staleness_threshold=${staleness_threshold:-0.6}
 trigger_parameter_sync_step=${trigger_parameter_sync_step:-4} # DEBUG
-require_batches=${require_batches:-1}
+require_batches=${require_batches:-2}
 partial_rollout=${partial_rollout:-True}
 
 ASYNC_CONFIG="

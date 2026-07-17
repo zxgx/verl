@@ -181,6 +181,21 @@ dflash:
   # Vocab-streaming token chunk size for the chunked / triton backends.
   loss_chunk_size: 1024
 
+  # V-GRPO (advantage-weighted policy-gradient) drafter loss (loss_type="vgrpo").
+  # Reuses the base RL rollout's group-relative advantage to turn the drafter's
+  # teacher-forced CE into a PPO-clip policy gradient (log pi = -CE, reusing the CE the
+  # loss already computes, so no extra forward / old-log-prob pass is needed).
+  #   vgrpo_agg_mode: normalization granularity (mirrors actor.loss_agg_mode):
+  #     "token-mean" (default) or "seq-mean-token-mean" (equal weight per trajectory).
+  vgrpo_agg_mode: token-mean
+  # PPO ratio clip range (1 - low, 1 + high). Only active once a stale old-log-prob is
+  # provided; rho == 1 in a single forward.
+  vgrpo_clip_low: 0.2
+  vgrpo_clip_high: 0.2
+  # Clamp advantages to >= 0 (avoids training the drafter to mispredict the target's
+  # realized tokens on low-reward trajectories, which would hurt acceptance).
+  vgrpo_positive_advantage_only: false
+
   # FlexAttention kernel backend for the draft's block-sparse attention: "triton"
   # (default torch.compile flex kernel) or "flash" (FlashAttention-4 cute-dsl
   # kernel; needs a recent flash_attn.cute + Hopper/Blackwell GPU).

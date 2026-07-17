@@ -146,6 +146,30 @@ class DFlashConfig(BaseConfig):
     loss_backend: str = "chunked"
     loss_chunk_size: int = 1024
 
+    # V-GRPO (advantage-weighted policy-gradient) drafter loss (loss_type="vgrpo").
+    # Replaces the teacher-forced SFT supervision with a PPO-clip policy gradient that
+    # reuses the base RL rollout's group-relative advantage. The drafter's log-prob of
+    # the realized next token is exactly ``-CE`` (reusing the cross-entropy the loss
+    # already computes, so no extra forward / log-prob pass is needed), so the objective
+    # is ``-min(rho * A, clip(rho) * A)`` with ``rho = exp(log pi - log pi_old)``. Because
+    # a single training forward has ``log pi_old == log pi`` (detached), ``rho == 1`` and
+    # the objective reduces to the advantage-weighted MLE ``A * CE`` -- the honest
+    # single-step (ppo_epochs=1) policy gradient -- while the clip range still activates
+    # if a genuine stale ``log pi_old`` is supplied later.
+    #   vgrpo_agg_mode: normalization granularity (mirrors actor.loss_agg_mode):
+    #       "token-mean" (pool every supervised draft token, default) or
+    #       "seq-mean-token-mean" (per-trajectory token-mean then mean over trajectories,
+    #       so each trajectory is weighted equally like the group-relative advantage).
+    #   vgrpo_clip_low / vgrpo_clip_high: PPO ratio clip range (1 - low, 1 + high).
+    #   vgrpo_positive_advantage_only: clamp advantages to >= 0. For a drafter, negative
+    #       advantage trains it to mispredict the target's realized tokens, which lowers
+    #       speculative acceptance; enabling this keeps only the "imitate the good
+    #       trajectories harder" signal.
+    vgrpo_agg_mode: str = "token-mean"
+    vgrpo_clip_low: float = 0.2
+    vgrpo_clip_high: float = 0.2
+    vgrpo_positive_advantage_only: bool = False
+
     # FlexAttention kernel backend for the draft's (non-causal, block-sparse)
     # attention. Only applies when the draft runs on ``flex_attention``:
     #   "triton" -- the default torch.compile Triton flex kernel (works anywhere).
@@ -179,13 +203,19 @@ class DFlashConfig(BaseConfig):
     drafter_weight_prefix: str = "dflash_drafter."
 
     def __post_init__(self):
-        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv"):
-            raise ValueError(f"dflash.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
+        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv", "vgrpo"):
+            raise ValueError(
+                f"dflash.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv', 'vgrpo'), got {self.loss_type!r}"
+            )
         if self.kl_direction not in ("forward", "reverse"):
             raise ValueError(f"dflash.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
         if self.e2e_tv_reduce_granularity not in ("block", "token"):
             raise ValueError(
                 f"dflash.e2e_tv_reduce_granularity must be 'block' or 'token', got {self.e2e_tv_reduce_granularity!r}"
+            )
+        if self.vgrpo_agg_mode not in ("token-mean", "seq-mean-token-mean"):
+            raise ValueError(
+                f"dflash.vgrpo_agg_mode must be 'token-mean' or 'seq-mean-token-mean', got {self.vgrpo_agg_mode!r}"
             )
         if self.loss_backend not in ("chunked", "torch", "triton"):
             raise ValueError(

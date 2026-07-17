@@ -1277,6 +1277,11 @@ class RayPPOTrainer:
         sum_pi_squared = tu.get(output, "sum_pi_squared") if calculate_sum_pi_squared else None
 
         old_log_prob_mfu = tu.get(output, "metrics")["mfu"]
+        # DFlash vgrpo: the drafter's behavior log-prob grid is recomputed *inside* this
+        # same actor forward (the engine attaches it when the drafter is vgrpo-trained), so
+        # it reuses the base target hidden states -- no dedicated second pass. Carry it on
+        # the batch as a per-response-token column (like ``advantages``) for the update.
+        dflash_grid = tu.get(output, "dflash_old_log_prob")
         # step 4. No padding to padding
         entropy = no_padding_2_padding(entropy, batch_td)
         log_probs = no_padding_2_padding(log_probs, batch_td)
@@ -1288,6 +1293,14 @@ class RayPPOTrainer:
             result["routed_experts"] = routed_experts
         if sum_pi_squared is not None:
             result["sum_pi_squared"] = sum_pi_squared.float()
+        if dflash_grid is not None:
+            from verl.models.transformers.dflash import unpack_response_blocks
+
+            grid_full = dflash_grid.values() if dflash_grid.is_nested else dflash_grid
+            # (total_nnz, block_size + 1) packed grid -> padded (B, resp_len, block_size + 1).
+            result["dflash_old_log_prob"] = unpack_response_blocks(
+                grid_full, batch_td["response_mask"], batch_td["input_ids"].offsets()
+            ).float()
         old_log_prob = tu.get_tensordict(result)
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu

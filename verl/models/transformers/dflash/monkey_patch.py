@@ -303,7 +303,18 @@ def _run_dflash_branch(model: nn.Module, output):
         loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),
         loss_backend=getattr(cfg, "loss_backend", "chunked"),
         loss_chunk_size=getattr(cfg, "loss_chunk_size", 1024),
+        advantages=inputs.get("advantages", None),
+        vgrpo_agg_mode=getattr(cfg, "vgrpo_agg_mode", "token-mean"),
+        vgrpo_clip_low=getattr(cfg, "vgrpo_clip_low", 0.2),
+        vgrpo_clip_high=getattr(cfg, "vgrpo_clip_high", 0.2),
+        vgrpo_positive_advantage_only=getattr(cfg, "vgrpo_positive_advantage_only", False),
+        old_logp_packed=inputs.get("old_logp", None),
+        anchor_mask=inputs.get("anchor_mask", None),
+        return_old_logprob=bool(inputs.get("return_old_logprob", False)),
     )
+    if inputs.get("return_old_logprob", False):
+        # ``loss`` is the (total_nnz, block_size) behavior log-prob grid; no loss_coef.
+        return loss, metrics
     if loss is None:
         return None, {}
 
@@ -314,13 +325,18 @@ def _make_patched_forward(original_forward):
     def patched_forward(self, *args, **kwargs):
         output = original_forward(*args, **kwargs)
         if getattr(self, "_dflash_active", False) and getattr(self, "_dflash_inputs", None) is not None:
+            inputs = self._dflash_inputs
             try:
-                loss, metrics = _run_dflash_branch(self, output)
+                result, metrics = _run_dflash_branch(self, output)
             finally:
                 self._dflash_captured = {}
                 self._dflash_final_hidden = None
-            if loss is not None:
-                output.dflash_loss = loss
+            if inputs.get("return_old_logprob", False):
+                # Behavior log-prob recompute pass: expose the (total_nnz, block_size)
+                # grid so the engine can carry it on the batch for the vgrpo update.
+                output.dflash_old_logp = result
+            elif result is not None:
+                output.dflash_loss = result
                 output.dflash_metrics = metrics
         return output
 

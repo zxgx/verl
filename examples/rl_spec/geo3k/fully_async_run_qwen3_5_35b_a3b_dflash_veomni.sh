@@ -60,6 +60,7 @@ dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
 dflash_loss_type=${dflash_loss_type:-ce}
 dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity:-token}
 dflash_loss_backend=${dflash_loss_backend:-triton}
 
 DFLASH_CONFIG="
@@ -74,6 +75,7 @@ DFLASH_CONFIG="
     actor_rollout_ref.model.dflash.lr=${dflash_lr} \
     actor_rollout_ref.model.dflash.loss_type=${dflash_loss_type} \
     actor_rollout_ref.model.dflash.kl_direction=${dflash_kl_direction} \
+    actor_rollout_ref.model.dflash.e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity} \
     actor_rollout_ref.model.dflash.loss_backend=${dflash_loss_backend} \
     actor_rollout_ref.model.dflash.num_speculative_tokens=${dflash_num_speculative_tokens}"
 
@@ -186,7 +188,7 @@ ALGORITHM_CONFIG="
 total_epochs=${total_epochs:-200}
 test_freq=${test_freq:-10}
 save_freq=${save_freq:--1}  # DEBUG
-total_rollout_steps=${total_rollout_steps:-$(( 64 * 100 ))}
+total_rollout_steps=${total_rollout_steps:-$(( 16 * 2 * 4 * 100 ))}
 
 TRAINER_CONFIG="
     trainer.logger=[console,wandb] \
@@ -220,7 +222,7 @@ REWARD_MODEL_CONFIG="
 # ===================================== Async Training =====================================
 staleness_threshold=${staleness_threshold:-0.6}
 trigger_parameter_sync_step=${trigger_parameter_sync_step:-4} # DEBUG
-require_batches=${require_batches:-1}
+require_batches=${require_batches:-2}
 partial_rollout=${partial_rollout:-True}
 
 ASYNC_CONFIG="

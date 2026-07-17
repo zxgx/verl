@@ -151,6 +151,9 @@ class FSDPEngine(BaseEngine):
             self.dflash_config is not None and self.dflash_config.enable and self.dflash_config.enable_train
         )
         self._dflash_present = self._dflash_train_enabled
+        # Toggled on only for the dedicated behavior-log-prob pass so the (forward-only)
+        # log-prob path recomputes the drafter's ``old_log_prob`` for the vgrpo ratio.
+        self._dflash_compute_old_logp = False
         # Set per training step in forward_backward_batch so the draft loss can be
         # normalized for gradient accumulation across local micro-batches.
         self._dflash_num_micro_batches = 1
@@ -993,9 +996,14 @@ class EngineEvalModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
-        # The DFlash draft branch (capture hooks + loss) only runs while training.
+        # The DFlash draft branch (capture hooks + loss) only runs while training, except
+        # when ``_dflash_compute_old_logp`` is set (vgrpo drafter): the drafter's behavior
+        # ``old_log_prob`` then rides this same forward-only actor log-prob pass, reusing the
+        # base target hidden states instead of a dedicated second forward.
         if hasattr(self.engine.module, "_dflash_active"):
-            self.engine.module._dflash_active = False
+            self.engine.module._dflash_active = self.engine._dflash_train_enabled and getattr(
+                self.engine, "_dflash_compute_old_logp", False
+            )
         self.engine.module.eval()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -1413,6 +1421,20 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
             )
 
+            # vgrpo behavior-log-prob recompute (piggybacked on this forward-only actor
+            # log-prob pass): the patched draft branch attached a full-sequence
+            # (total_nnz, block_size + 1) grid of drafter log-probs + anchor mask. Carry it
+            # as a per-token nested column keyed by the same full cu_seqlens as ``log_probs``
+            # (the SP gather is already folded into the grid), so it rides the standard
+            # log-prob output/collation path onto the batch for the vgrpo update to gather.
+            if forward_only and getattr(self, "_dflash_compute_old_logp", False):
+                old_logp_grid = getattr(raw_output, "dflash_old_logp", None)
+                if old_logp_grid is not None:
+                    cu_seqlens = micro_batch["input_ids"].offsets()
+                    model_output["dflash_old_log_prob"] = torch.nested.nested_tensor_from_jagged(
+                        old_logp_grid, cu_seqlens
+                    )
+
             if loss_function is not None:
                 loss, metrics = loss_function(
                     model_output=model_output, data=micro_batch, dp_group=self.get_data_parallel_group()
@@ -1516,6 +1538,42 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 pos_vals = pos_vals[0]
             position_ids_flat = pos_vals.reshape(-1)
 
+        # The V-GRPO draft loss reuses the base RL rollout's group-relative advantage,
+        # so pack the per-token advantage (aligned to the full pre-SP-slice sequence)
+        # when it is both available and needed by the configured loss. The behavior
+        # log-prob recompute (``compute_old_logp``) only needs -CE, so advantages are
+        # not required on that forward-only pass.
+        compute_old_logp = getattr(self, "_dflash_compute_old_logp", False)
+        is_vgrpo = getattr(self.module, "_dflash_cfg", None) is not None and getattr(
+            self.module._dflash_cfg, "loss_type", "ce"
+        ) == "vgrpo"
+        advantages_flat = None
+        if is_vgrpo and not compute_old_logp:
+            advantages = micro_batch.get("advantages", None)
+            if advantages is None or response_mask is None:
+                raise RuntimeError(
+                    "DFlash loss_type='vgrpo' requires 'advantages' and 'response_mask' in the micro-batch."
+                )
+            from verl.models.transformers.dflash import build_rmpad_advantages
+
+            advantages_flat = build_rmpad_advantages(advantages, response_mask, cu_seqlens, total_nnz)
+
+        # For the update, reconstruct the sequence-aligned behavior tensor recomputed on the
+        # actor log-prob pass -- carried per-response-token like ``advantages`` -- into
+        # packed (total_nnz, block_size + 1): [:, :-1] is the behavior log-prob grid, [:, -1]
+        # is the frozen anchor mask replayed so both passes evaluate the same anchors.
+        # Absent for the first step / non-vgrpo, so the vgrpo ratio degenerates to 1.
+        old_logp_flat = None
+        anchor_mask_flat = None
+        if is_vgrpo and not compute_old_logp:
+            old_logp_padded = micro_batch.get("dflash_old_log_prob", None)
+            if old_logp_padded is not None and response_mask is not None:
+                from verl.models.transformers.dflash import build_rmpad_block_grid
+
+                packed = build_rmpad_block_grid(old_logp_padded, response_mask, cu_seqlens, total_nnz)
+                old_logp_flat = packed[:, :-1].contiguous()
+                anchor_mask_flat = packed[:, -1].contiguous()
+
         sp_size = self.ulysses_sequence_parallel_size
         sp_group = self.ulysses_parallel_group
         sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
@@ -1524,6 +1582,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "input_ids": input_ids_flat,
             "cu_seqlens": cu_seqlens,
             "loss_mask": loss_mask_flat,
+            "advantages": advantages_flat,
+            "old_logp": old_logp_flat,
+            "anchor_mask": anchor_mask_flat,
+            "return_old_logprob": compute_old_logp,
             "position_ids": position_ids_flat,
             "pad_size": output_args.get("pad_size", 0),
             "sp_group": sp_group,
@@ -1555,6 +1617,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
     def _maybe_compute_mtp_loss(self, **kwargs):
         """Hook for the auxiliary MTP speculative-head loss. Default: disabled."""
         return None
+
+    def dflash_needs_old_logp(self) -> bool:
+        """Whether a forward-only actor log-prob pass should *also* recompute the DFlash
+        drafter's behavior log-prob.
+
+        True only when the drafter is trained with the advantage-weighted ``vgrpo`` loss,
+        which needs a stale ``log pi_old`` to form its PPO ratio. When True the drafter
+        grid rides the actor's existing ``old_log_prob`` forward (reusing the base target
+        hidden states) instead of a dedicated second pass, so no extra target forward,
+        activations or comms are spent on the drafter.
+        """
+        if not getattr(self, "_dflash_train_enabled", False):
+            return False
+        cfg = getattr(self.module, "_dflash_cfg", None)
+        return cfg is not None and getattr(cfg, "loss_type", "ce") == "vgrpo"
 
 
 @EngineRegistry.register(model_type="value_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

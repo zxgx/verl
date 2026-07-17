@@ -442,6 +442,10 @@ actor_rollout_ref:
       loss_teacher_temperature: 1.0
       loss_backend: chunked
       loss_chunk_size: 1024
+      vgrpo_agg_mode: token-mean
+      vgrpo_clip_low: 0.2
+      vgrpo_clip_high: 0.2
+      vgrpo_positive_advantage_only: false
       flex_kernel_backend: triton
       attention_dropout: null
       mask_token_id: null
@@ -693,6 +697,10 @@ critic:
       loss_teacher_temperature: 1.0
       loss_backend: chunked
       loss_chunk_size: 1024
+      vgrpo_agg_mode: token-mean
+      vgrpo_clip_low: 0.2
+      vgrpo_clip_high: 0.2
+      vgrpo_positive_advantage_only: false
       flex_kernel_backend: triton
       attention_dropout: null
       mask_token_id: null

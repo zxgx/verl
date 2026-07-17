@@ -40,6 +40,7 @@ all injected as arguments) so the block construction / loss can be reused for
 other speculative-decoding heads in the future.
 """
 
+from contextlib import nullcontext
 from typing import Callable, Optional
 
 import torch
@@ -78,6 +79,103 @@ def build_rmpad_loss_mask(response_mask: torch.Tensor, cu_seqlens: torch.Tensor,
     if loss_mask_flat.numel() != total_nnz:
         return torch.ones(total_nnz, dtype=torch.float32, device=device)
     return loss_mask_flat.float()
+
+
+def build_rmpad_advantages(
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    total_nnz: int,
+) -> torch.Tensor:
+    """Scatter a padded/nested ``(B, resp_len)`` advantage tensor into packed ``(total_nnz,)``.
+
+    Mirrors :func:`build_rmpad_loss_mask` but carries the per-response-token advantage
+    *value* (0 on prompt tokens). Used by the ``vgrpo`` draft loss to weight each
+    supervised draft token by the group-relative advantage of the trajectory it belongs
+    to. The response tokens occupy the tail of each sample in the packed layout, so the
+    flattened per-token advantages (in ``(sample, position)`` order) line up with the
+    response positions selected by the loss-mask. Falls back to all-zero advantages
+    (i.e. no policy-gradient signal) when the shapes cannot be reconciled.
+    """
+    device = cu_seqlens.device
+    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+    resp_sel = loss_mask_flat > 0.5
+    if getattr(advantages, "is_nested", False):
+        adv_vals = advantages.values().reshape(-1).float()
+    else:
+        rm = response_mask
+        if getattr(rm, "is_nested", False):
+            rm = rm.to_padded_tensor(0.0)
+        adv_vals = advantages[rm.to(torch.bool)].reshape(-1).float()
+    packed_adv = torch.zeros(total_nnz, dtype=torch.float32, device=device)
+    if int(resp_sel.sum().item()) == adv_vals.numel():
+        packed_adv[resp_sel] = adv_vals.to(device)
+    return packed_adv
+
+
+def unpack_response_blocks(
+    grid_full: torch.Tensor,
+    response_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Extract the response rows of a packed ``(total_nnz, block_size)`` grid into a
+    padded ``(B, max_resp_len, block_size)`` tensor (response tokens in packed order).
+
+    Inverse of :func:`build_rmpad_block_grid`. Mirrors how ``advantages`` are carried on
+    the batch (per-response-token, no shift), so the drafter behavior log-prob grid can be
+    stored as an ordinary per-token batch column that survives repartitioning. Response
+    tokens occupy the tail of each sample in the packed layout.
+    """
+    device = grid_full.device
+    block_size = grid_full.shape[-1]
+    total_nnz = grid_full.shape[0]
+    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+    resp_sel = loss_mask_flat > 0.5
+    total_lens = cu_seqlens.diff()
+    response_lens = torch.minimum(
+        response_mask.sum(dim=-1).to(total_lens.dtype), total_lens
+    )  # per-sample real response length
+    max_resp = int(response_lens.max().item()) if response_lens.numel() else 0
+    bsz = response_lens.numel()
+    padded = torch.zeros(bsz, max_resp, block_size, dtype=grid_full.dtype, device=device)
+    resp_rows = grid_full[resp_sel]  # (num_resp_tokens, block_size), sample-major order
+    write_col = torch.cat([torch.arange(int(n.item()), device=device) for n in response_lens]) if bsz else (
+        torch.zeros(0, dtype=torch.long, device=device)
+    )
+    write_row = torch.repeat_interleave(torch.arange(bsz, device=device), response_lens)
+    if resp_rows.shape[0] == write_row.shape[0]:
+        padded[write_row, write_col] = resp_rows
+    return padded
+
+
+def build_rmpad_block_grid(
+    padded_grid: torch.Tensor,
+    response_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    total_nnz: int,
+) -> torch.Tensor:
+    """Scatter a padded ``(B, max_resp_len, block_size)`` grid into packed ``(total_nnz, block_size)``.
+
+    Inverse of :func:`unpack_response_blocks`; the ``(·, block_size)`` analogue of
+    :func:`build_rmpad_advantages`. Places each sample's response-token block rows at the
+    response tail of the packed layout (prompt rows stay zero). Used by the vgrpo update to
+    reconstruct the behavior log-prob grid, gathered by absolute anchor position.
+    """
+    device = cu_seqlens.device
+    block_size = padded_grid.shape[-1]
+    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+    resp_sel = loss_mask_flat > 0.5
+    total_lens = cu_seqlens.diff()
+    response_lens = torch.minimum(response_mask.sum(dim=-1).to(total_lens.dtype), total_lens)
+    bsz = response_lens.numel()
+    read_row = torch.repeat_interleave(torch.arange(bsz, device=device), response_lens)
+    read_col = torch.cat([torch.arange(int(n.item()), device=device) for n in response_lens]) if bsz else (
+        torch.zeros(0, dtype=torch.long, device=device)
+    )
+    grid = torch.zeros(total_nnz, block_size, dtype=torch.float32, device=device)
+    if int(resp_sel.sum().item()) == read_row.shape[0]:
+        grid[resp_sel] = padded_grid.to(device, torch.float32)[read_row, read_col]
+    return grid
 
 
 def _packed_position_ids(cu_seqlens: torch.Tensor, total_nnz: int, device) -> torch.Tensor:
@@ -173,6 +271,28 @@ def _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device
         sample_end.reshape(-1),
         keep.reshape(-1),
     )
+
+
+def _anchor_blocks_from_mask(cu_seqlens, anchor_mask, device):
+    """Build flat block descriptors from a frozen ``(total_nnz,)`` anchor mask.
+
+    The replay counterpart of :func:`_sample_anchor_blocks`: instead of drawing a random
+    anchor set, take exactly the positions flagged in ``anchor_mask`` (produced by the
+    behavior-log-prob recompute pass and carried on the batch). ``torch.nonzero`` returns
+    ascending indices, which are sample-major in the packed layout, matching the sampler's
+    within-sample ascending ordering. Returns ``None`` when no anchor is flagged.
+    """
+    anchor_abs = torch.nonzero(anchor_mask > 0.5, as_tuple=False).flatten().to(device)
+    if anchor_abs.numel() == 0:
+        return None
+    bsz = cu_seqlens.numel() - 1
+    lens = cu_seqlens.diff()
+    sample_id = torch.repeat_interleave(torch.arange(bsz, device=device), lens)  # (total_nnz,)
+    anchor_sample = sample_id[anchor_abs]
+    sample_start = cu_seqlens[:-1][anchor_sample]
+    sample_end = cu_seqlens[1:][anchor_sample]
+    keep = torch.ones_like(anchor_abs, dtype=torch.bool)
+    return anchor_abs, sample_start, sample_end, keep
 
 
 def _partition_blocks(n_total: int, sp_size: int, sp_rank: int):
@@ -352,6 +472,14 @@ def dflash_train_forward(
     loss_teacher_temperature: float = 1.0,
     loss_backend: str = "chunked",
     loss_chunk_size: int = 1024,
+    advantages: Optional[torch.Tensor] = None,
+    vgrpo_agg_mode: str = "token-mean",
+    vgrpo_clip_low: float = 0.2,
+    vgrpo_clip_high: float = 0.2,
+    vgrpo_positive_advantage_only: bool = False,
+    old_logp_packed: Optional[torch.Tensor] = None,
+    anchor_mask: Optional[torch.Tensor] = None,
+    return_old_logprob: bool = False,
 ):
     """Run one parallel-block DFlash training forward on packed (rmpad) inputs.
 
@@ -391,9 +519,38 @@ def dflash_train_forward(
             block stays RoPE-contiguous even when it runs past the sample end.
         loss_type: draft-supervision objective -- ``"ce"`` (default hard-label
             cross-entropy), ``"kl"`` / ``"tv"`` (distill the base policy's
-            next-token distribution), or ``"e2e_tv"`` (end-to-end multi-step TV
+            next-token distribution), ``"e2e_tv"`` (end-to-end multi-step TV
             loss, Eq. 13: per-step TV composed into the per-block acceptance
-            length); see ``draft_loss.py``.
+            length), or ``"vgrpo"`` (advantage-weighted PPO-clip policy gradient
+            on the drafter's per-token log-prob ``-CE``; requires ``advantages``);
+            see ``draft_loss.py``.
+        advantages: ``(total_nnz,)`` packed per-token group-relative advantage
+            (0 on prompt tokens), required for ``loss_type="vgrpo"``. Each
+            supervised draft token predicting the token at absolute position ``p``
+            is weighted by ``advantages[p]`` (constant per trajectory for GRPO).
+        vgrpo_agg_mode: ``"token-mean"`` (pool all supervised draft tokens) or
+            ``"seq-mean-token-mean"`` (per-trajectory token-mean then mean over
+            trajectories); mirrors ``actor.loss_agg_mode``. Only for ``vgrpo``.
+        vgrpo_clip_low / vgrpo_clip_high: PPO ratio clip range ``(1 - low, 1 + high)``.
+        vgrpo_positive_advantage_only: clamp advantages to ``>= 0`` before weighting.
+        old_logp_packed: optional ``(total_nnz, block_size)`` sequence-aligned behavior
+            log-prob of the drafter, indexed by ``[anchor_position, offset]``. Produced
+            once by the trainer's log-prob recompute pass (``return_old_logprob=True``,
+            the same path that recomputes the base ``old_log_prob`` / ref log-prob) and
+            carried on the batch, so the ``vgrpo`` update forms the genuine PPO ratio
+            ``rho = exp(log pi - log pi_old)`` by gathering, for each supervised draft
+            row, ``old_logp_packed[anchor_abs, offset]``. It is computed over *all*
+            response anchors so any anchor the update samples is covered (no cross-pass
+            seed coordination). When ``None`` the ratio degenerates to ``1``.
+        anchor_mask: optional ``(total_nnz,)`` binary mask marking the *frozen* anchor
+            positions to replay (instead of sampling a fresh set). The behavior-log-prob
+            recompute pass samples a bounded anchor set and returns this mask; the update
+            replays exactly those anchors so ``old_logp_packed`` aligns row-for-row.
+        return_old_logprob: log-prob recompute mode. Runs the draft body under
+            ``no_grad`` on the (bounded) sampled anchor set and returns a packed
+            ``(total_nnz, block_size + 1)`` tensor -- the first ``block_size`` columns are
+            the behavior log-prob grid (SP-reduced), the last column is the frozen anchor
+            mask -- instead of a loss. The drafter analogue of recomputing old log-prob.
         lm_head_weight: ``(V, H)`` detached shared output projection. Required for
             the ``kl`` / ``tv`` / ``e2e_tv`` distillation losses (used for both the
             student and teacher logits). When ``None`` the legacy ``logits_fn``
@@ -413,6 +570,8 @@ def dflash_train_forward(
     Returns:
         ``(loss, metrics)``. ``loss`` is a scalar tensor; ``metrics`` is a dict of
         python floats. Returns ``(None, {})`` if no valid anchor could be sampled.
+        When ``return_old_logprob=True`` instead returns ``(old_logp_grid, {})`` where
+        ``old_logp_grid`` is a ``(total_nnz, block_size)`` behavior log-prob tensor.
 
     Loss normalization (SP correctness):
         Let ``W`` be the global sum of position weights over *all* sampled blocks
@@ -426,20 +585,31 @@ def dflash_train_forward(
     device = input_ids.device
     total_nnz = input_ids.shape[0]
     assert mask_token_id is not None, "DFlash draft config must define a mask_token_id"
+    if loss_type == "vgrpo" and advantages is None and not return_old_logprob:
+        raise ValueError(
+            "DFlash loss_type='vgrpo' requires per-token advantages, but none were provided. "
+            "The base RL rollout must populate 'advantages' in the actor micro-batch."
+        )
 
-    # Synchronized anchor sampling so every SP rank shares one anchor set.
-    generator = None
-    if anchor_seed is not None:
-        seed = anchor_seed
-    elif sp_size > 1:
-        seed = _broadcast_seed(sp_group, device)
+    # Anchor set. Either replay a frozen set carried on the batch (``anchor_mask``, so
+    # the behavior-log-prob recompute pass and the update evaluate the *same* anchors
+    # despite independent micro-batch packing) or sample a fresh synchronized set.
+    if anchor_mask is not None:
+        sampled = _anchor_blocks_from_mask(cu_seqlens, anchor_mask, device)
     else:
-        seed = None
-    if seed is not None:
-        generator = torch.Generator(device=device)
-        generator.manual_seed(seed)
+        # Synchronized anchor sampling so every SP rank shares one anchor set.
+        generator = None
+        if anchor_seed is not None:
+            seed = anchor_seed
+        elif sp_size > 1:
+            seed = _broadcast_seed(sp_group, device)
+        else:
+            seed = None
+        if seed is not None:
+            generator = torch.Generator(device=device)
+            generator.manual_seed(seed)
 
-    sampled = _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device, generator=generator)
+        sampled = _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device, generator=generator)
     if sampled is None:
         # No valid anchors in this micro-batch (e.g. the supervised region was
         # truncated away, or a DP group drew only short / answer-less samples).
@@ -458,6 +628,16 @@ def dflash_train_forward(
     else:
         anchor_abs_all, sample_start_all, sample_end_all, keep_all = sampled
     n_total = anchor_abs_all.shape[0]
+
+    def _old_logprob_return(grid: torch.Tensor) -> torch.Tensor:
+        # Append the frozen anchor mask (last column) so the update can replay exactly
+        # this (bounded) anchor set; the full pre-partition set is identical across SP
+        # ranks. Returns the packed ``(total_nnz, block_size + 1)`` behavior tensor.
+        mask_col = torch.zeros(total_nnz, 1, dtype=grid.dtype, device=device)
+        real_anchors = anchor_abs_all[keep_all]
+        if real_anchors.numel() > 0:
+            mask_col[real_anchors, 0] = 1.0
+        return torch.cat([grid, mask_col], dim=1)
 
     own_idx, partition_mode = _partition_blocks(n_total, sp_size, sp_rank)
     own_idx = own_idx.to(device)
@@ -501,12 +681,16 @@ def dflash_train_forward(
     else:
         attn_mask = create_dflash_sdpa_mask_packed(anchor_attn, start_attn, keep_attn, ctx_nnz, block_size, device)
 
-    last_hidden = draft_transformer(
-        position_ids=full_position_ids,
-        noise_embedding=noise_embedding,
-        target_hidden=target_hidden_b,
-        attention_mask=attn_mask,
-    )
+    # Behavior-logprob recompute is grad-free: skip the autograd graph (covers all
+    # anchors, so the activations would be large) -- we only read out -CE.
+    _draft_fwd_ctx = torch.no_grad() if return_old_logprob else nullcontext()
+    with _draft_fwd_ctx:
+        last_hidden = draft_transformer(
+            position_ids=full_position_ids,
+            noise_embedding=noise_embedding,
+            target_hidden=target_hidden_b,
+            attention_mask=attn_mask,
+        )
     # Drop bucket-padded draft blocks before the loss (no-op when unpadded).
     last_hidden = last_hidden[:, : n_own * block_size]
     flat_hidden = last_hidden.reshape(-1, last_hidden.size(-1))  # (N_own*block_size, H)
@@ -531,15 +715,22 @@ def dflash_train_forward(
     flat_targets = target_ids.reshape(-1)
     flat_weight = weight.reshape(-1)
     flat_label_indices = safe_label_indices.reshape(-1)
+    # ``vgrpo`` builds its policy gradient on the drafter's per-token log-prob of the
+    # realized token, which is exactly the hard-label CE (``log pi = -CE``); reuse the
+    # CE machinery for the grad-bearing loss and let the vgrpo wrapper reweight it.
+    token_loss_type = "ce" if loss_type == "vgrpo" else loss_type
+    vgrpo_prenormalized = False  # seq-mean-token-mean folds normalization into weights
+    vgrpo_extra: dict = {}
     if keep_idx.numel() > 0:
         kept_hidden = flat_hidden.index_select(0, keep_idx)  # (M, H) gradient-bearing
         kept_targets = flat_targets.index_select(0, keep_idx)
         kept_weight = flat_weight.index_select(0, keep_idx)
+        kept_label_indices = flat_label_indices.index_select(0, keep_idx)
         loss_per_token, pred_correct, ce_per_token, tv_per_token = _compute_token_loss(
-            loss_type=loss_type,
+            loss_type=token_loss_type,
             kept_hidden=kept_hidden,
             kept_targets=kept_targets,
-            kept_label_indices=flat_label_indices.index_select(0, keep_idx),
+            kept_label_indices=kept_label_indices,
             logits_fn=logits_fn,
             lm_head_weight=lm_head_weight,
             target_final_hidden=target_final_hidden,
@@ -549,6 +740,23 @@ def dflash_train_forward(
             loss_backend=loss_backend,
             loss_chunk_size=loss_chunk_size,
         )
+        if return_old_logprob:
+            # Behavior-logprob recompute: scatter the per-row drafter log-prob
+            # ``-CE`` into a ``(total_nnz, block_size)`` grid keyed by
+            # ``[anchor_position, offset]`` so the (separately packed) update forward
+            # can gather it by absolute anchor position (see ``old_logp_packed``).
+            grid = _scatter_old_logprob(
+                logp_per_row=(-ce_per_token).detach(),
+                keep_idx=keep_idx,
+                anchor_abs=anchor_abs,
+                block_size=block_size,
+                total_nnz=total_nnz,
+                sp_group=sp_group,
+                sp_size=sp_size,
+                partition_mode=partition_mode,
+                device=device,
+            )
+            return _old_logprob_return(grid), {}
         if loss_type == "e2e_tv":
             # End-to-end multi-step TV: compose per-step TV into the per-block
             # acceptance-length objective (Eq. 13). The fixed position decay is
@@ -560,9 +768,53 @@ def dflash_train_forward(
                 block_size=block_size,
                 granularity=e2e_tv_reduce_granularity,
             )
+        elif loss_type == "vgrpo":
+            # Advantage-weighted PPO-clip policy gradient on the drafter log-prob.
+            # ``loss_per_token`` here is the grad-bearing CE == -log pi(y | h).
+            # Genuine old log-prob: gather the behavior drafter's stored per-row
+            # log-prob at each supervised row's ``[anchor_position, offset]`` from the
+            # sequence-aligned grid recomputed by the trainer's log-prob pass. When it
+            # is absent the ratio degenerates to 1 (log pi_old = (log pi).detach()).
+            old_log_prob = None
+            if old_logp_packed is not None:
+                kept_anchor_pos = anchor_abs[keep_idx // block_size]
+                kept_offset = keep_idx % block_size
+                old_log_prob = old_logp_packed[kept_anchor_pos, kept_offset].detach()
+            loss_per_token, numerator, weight_sum, vgrpo_prenormalized, vgrpo_extra = _aggregate_vgrpo(
+                ce_per_token=loss_per_token,
+                kept_weight=kept_weight,
+                kept_label_indices=kept_label_indices,
+                keep_idx=keep_idx,
+                anchor_abs=anchor_abs,
+                cu_seqlens=cu_seqlens,
+                block_size=block_size,
+                advantages=advantages,
+                agg_mode=vgrpo_agg_mode,
+                clip_low=vgrpo_clip_low,
+                clip_high=vgrpo_clip_high,
+                positive_advantage_only=vgrpo_positive_advantage_only,
+                sp_group=sp_group,
+                partition_mode=partition_mode,
+                old_log_prob=old_log_prob,
+            )
         else:
             numerator = (loss_per_token * kept_weight).sum()
             weight_sum = kept_weight.sum()
+    elif return_old_logprob:
+        # No supervised rows this micro-batch: return an all-zero behavior grid (rho == 1
+        # on replay) but still carry the frozen anchor mask for a consistent replay set.
+        grid = _scatter_old_logprob(
+            logp_per_row=flat_hidden.new_zeros(0),
+            keep_idx=keep_idx,
+            anchor_abs=anchor_abs,
+            block_size=block_size,
+            total_nnz=total_nnz,
+            sp_group=sp_group,
+            sp_size=sp_size,
+            partition_mode=partition_mode,
+            device=device,
+        )
+        return _old_logprob_return(grid), {}
     else:
         # Degenerate micro-batch (every block padded out): zero loss kept on-graph.
         numerator = flat_hidden.sum() * 0.0
@@ -572,15 +824,23 @@ def dflash_train_forward(
         pred_correct = torch.zeros(0, dtype=torch.bool, device=device)
         tv_per_token = flat_hidden.new_zeros(0)
 
-    # Global denominator (sum of weights over ALL blocks) for SP correctness.
-    if partition_mode and sp_group is not None:
-        global_weight_sum = weight_sum.clone()
-        dist.all_reduce(global_weight_sum, op=dist.ReduceOp.SUM, group=sp_group)
-        scale = float(sp_size)
+    if vgrpo_prenormalized:
+        # seq-mean-token-mean already folded the (SP-reduced) per-trajectory denominator
+        # and trajectory count into the per-token weights, so ``numerator`` is the final
+        # (own-rank) loss sum. Under SP partition the ``sp_size`` factor cancels FSDP's
+        # mean-over-SP, exactly like the token-mean path below.
+        scale = float(sp_size) if (partition_mode and sp_group is not None) else 1.0
+        loss = scale * numerator
     else:
-        global_weight_sum = weight_sum
-        scale = 1.0
-    loss = scale * numerator / (global_weight_sum + 1e-6)
+        # Global denominator (sum of weights over ALL blocks) for SP correctness.
+        if partition_mode and sp_group is not None:
+            global_weight_sum = weight_sum.clone()
+            dist.all_reduce(global_weight_sum, op=dist.ReduceOp.SUM, group=sp_group)
+            scale = float(sp_size)
+        else:
+            global_weight_sum = weight_sum
+            scale = 1.0
+        loss = scale * numerator / (global_weight_sum + 1e-6)
 
     metrics = _compute_metrics(
         keep_idx=keep_idx,
@@ -595,7 +855,133 @@ def dflash_train_forward(
         partition_mode=partition_mode,
         has_sampling=(lm_head_weight is not None and target_final_hidden is not None),
     )
+    metrics.update(vgrpo_extra)
     return loss, metrics
+
+
+def _scatter_old_logprob(
+    *,
+    logp_per_row: torch.Tensor,
+    keep_idx: torch.Tensor,
+    anchor_abs: torch.Tensor,
+    block_size: int,
+    total_nnz: int,
+    sp_group,
+    sp_size: int,
+    partition_mode: bool,
+    device,
+):
+    """Scatter per-supervised-row drafter log-probs into a ``(total_nnz, block_size)`` grid.
+
+    Row ``keep_idx[i]`` belongs to owned anchor ``keep_idx[i] // block_size`` at offset
+    ``keep_idx[i] % block_size``; its absolute anchor position is
+    ``anchor_abs[keep_idx[i] // block_size]``. We place ``logp_per_row[i]`` at
+    ``grid[anchor_pos, offset]``. Under SP each rank owns a disjoint anchor slice, so a
+    SUM all-reduce over the SP group reassembles the full grid on every rank (the update
+    forward gathers from it by absolute position). Returns the ``(total_nnz, block_size)``
+    grid.
+    """
+    grid = torch.zeros(total_nnz, block_size, dtype=torch.float32, device=device)
+    if keep_idx.numel() > 0:
+        anchor_pos = anchor_abs[keep_idx // block_size]
+        offset = keep_idx % block_size
+        grid[anchor_pos, offset] = logp_per_row.to(grid.dtype)
+    if partition_mode and sp_group is not None:
+        dist.all_reduce(grid, op=dist.ReduceOp.SUM, group=sp_group)
+    return grid
+
+
+def _aggregate_vgrpo(
+    *,
+    ce_per_token: torch.Tensor,
+    kept_weight: torch.Tensor,
+    kept_label_indices: torch.Tensor,
+    keep_idx: torch.Tensor,
+    anchor_abs: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    block_size: int,
+    advantages: torch.Tensor,
+    agg_mode: str,
+    clip_low: float,
+    clip_high: float,
+    positive_advantage_only: bool,
+    sp_group,
+    partition_mode: bool,
+    old_log_prob: Optional[torch.Tensor] = None,
+):
+    r"""Advantage-weighted PPO-clip policy-gradient loss on the drafter log-prob.
+
+    ``ce_per_token`` is the grad-bearing hard-label cross-entropy on the supervised
+    (kept) rows, i.e. the drafter's negative log-prob of the realized next token
+    ``-log pi_phi(y | h)``. The V-GRPO per-token objective is the standard PPO-clip
+    surrogate::
+
+        rho    = exp(log pi - log pi_old)          # log pi_old = (log pi).detach()
+        pg     = -min(rho * A, clip(rho, 1-lo, 1+hi) * A)
+
+    In a single training forward ``log pi_old == log pi`` so ``rho == 1`` numerically
+    (but grad-bearing), the clip is inactive, and the loss reduces to the
+    advantage-weighted MLE ``A * CE`` -- the honest ``ppo_epochs=1`` policy gradient
+    that reuses the CE the loss already computed (no extra forward / log-prob pass).
+    The clip range activates unchanged if a genuine stale ``log pi_old`` is supplied.
+
+    Returns ``(pg_per_token, numerator, weight_sum, prenormalized, extra_metrics)``:
+    ``pg_per_token`` replaces ``loss_per_token`` for logging; ``numerator`` /
+    ``weight_sum`` feed the SP/FSDP normalization. For ``agg_mode="token-mean"`` the
+    reduction is the pooled weighted token-mean (``prenormalized=False``). For
+    ``seq-mean-token-mean`` the per-trajectory denominator (SP-reduced, grad-free) and
+    trajectory count are folded into per-token weights so every trajectory is weighted
+    equally like the group-relative advantage, and ``numerator`` is the final loss sum
+    (``prenormalized=True``).
+    """
+    adv = advantages.index_select(0, kept_label_indices).detach()
+    if positive_advantage_only:
+        adv = adv.clamp(min=0.0)
+
+    log_prob = -ce_per_token
+    # Genuine behavior log-prob when supplied (from the pre-update / MIS v1 draft body),
+    # else the single-forward degenerate case log pi_old == log pi (rho == 1).
+    if old_log_prob is None:
+        old_log_prob = log_prob.detach()
+    ratio = torch.exp(log_prob - old_log_prob)
+    pg1 = ratio * adv
+    pg2 = torch.clamp(ratio, 1.0 - clip_low, 1.0 + clip_high) * adv
+    pg_per_token = -torch.min(pg1, pg2)
+
+    if agg_mode == "seq-mean-token-mean":
+        bsz = cu_seqlens.numel() - 1
+        # Map each kept token to its trajectory (sample) index.
+        block_sample = torch.searchsorted(cu_seqlens[1:].contiguous(), anchor_abs, right=True)
+        token_sample = block_sample.repeat_interleave(block_size)
+        token_sample_kept = token_sample.index_select(0, keep_idx).clamp(0, bsz - 1)
+        # Per-trajectory weight sum (grad-free) over ALL blocks; SP-reduce so every rank
+        # shares the same per-trajectory denominator and trajectory count.
+        w_seq = torch.zeros(bsz, device=ce_per_token.device, dtype=torch.float32)
+        w_seq.scatter_add_(0, token_sample_kept, kept_weight.detach().float())
+        if partition_mode and sp_group is not None:
+            dist.all_reduce(w_seq, op=dist.ReduceOp.SUM, group=sp_group)
+        n_seq = (w_seq > 0).sum().clamp(min=1).float()
+        denom = (n_seq * w_seq.index_select(0, token_sample_kept)).clamp(min=1e-6)
+        w_prime = kept_weight / denom
+        numerator = (pg_per_token * w_prime).sum()
+        weight_sum = numerator.new_zeros(())  # unused (prenormalized path)
+        prenormalized = True
+    else:  # token-mean
+        numerator = (pg_per_token * kept_weight).sum()
+        weight_sum = kept_weight.sum()
+        prenormalized = False
+
+    with torch.no_grad():
+        clipped = (pg2 < pg1).float().mean() if pg_per_token.numel() > 0 else pg_per_token.new_zeros(())
+        approx_kl = (old_log_prob - log_prob).mean() if log_prob.numel() > 0 else log_prob.new_zeros(())
+        extra = {
+            "dflash/vgrpo/adv_mean": adv.mean().item() if adv.numel() > 0 else 0.0,
+            "dflash/vgrpo/adv_abs_mean": adv.abs().mean().item() if adv.numel() > 0 else 0.0,
+            "dflash/vgrpo/ratio_mean": ratio.mean().item() if ratio.numel() > 0 else 1.0,
+            "dflash/vgrpo/clip_frac": clipped.item(),
+            "dflash/vgrpo/approx_kl": approx_kl.item(),
+        }
+    return pg_per_token, numerator, weight_sum, prenormalized, extra
 
 
 def _aggregate_e2e_tv(*, tv_per_token, keep_idx, n_own, block_size, granularity="block"):

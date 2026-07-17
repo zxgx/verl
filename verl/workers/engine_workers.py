@@ -656,7 +656,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
-        output = self.actor.infer_batch(data)
+        # When the DFlash drafter is trained with the vgrpo loss, piggyback its behavior
+        # log-prob recompute on this same (forward-only) actor pass: toggling the flag
+        # turns the draft branch on inside the eval forward, which attaches a full-sequence
+        # ``dflash_old_log_prob`` grid to the output (see the engine's ``forward_step``
+        # capture). This reuses the base target forward / hidden states rather than paying
+        # for a dedicated second pass. No-op (flag stays False) for SFT / non-vgrpo drafters.
+        engine = self.actor.engine
+        engine._dflash_compute_old_logp = engine.dflash_needs_old_logp()
+        try:
+            output = self.actor.infer_batch(data)
+        finally:
+            engine._dflash_compute_old_logp = False
 
         return output.cpu() if output is not None else None
 
