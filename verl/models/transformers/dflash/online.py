@@ -739,6 +739,13 @@ def dflash_train_forward(
             loss_teacher_temperature=loss_teacher_temperature,
             loss_backend=loss_backend,
             loss_chunk_size=loss_chunk_size,
+            # The behavior-log-prob recompute only consumes ``ce_per_token`` (the ``-CE``
+            # log-prob grid, below); its loss / argmax / TV outputs are discarded. So skip
+            # the TV rejection-sampling metric there -- it costs a full extra teacher
+            # ``lm_head`` projection (``h @ w.T`` over the vocab) that would be thrown away.
+            # During training we keep it so every loss type logs aligned ``sampling_*``
+            # metrics each step.
+            compute_sampling_tv=not return_old_logprob,
         )
         if return_old_logprob:
             # Behavior-logprob recompute: scatter the per-row drafter log-prob
@@ -1042,6 +1049,7 @@ def _compute_token_loss(
     loss_teacher_temperature: float,
     loss_backend: str,
     loss_chunk_size: int,
+    compute_sampling_tv: bool = True,
 ):
     """Per-token draft loss + (argmax-correct, hard-CE, TV) metrics on supervised rows.
 
@@ -1058,8 +1066,16 @@ def _compute_token_loss(
     quantity that gives the rejection-sampling per-step acceptance rate
     ``alpha = 1 - d_TV`` (Bebop, arXiv:2606.12370). It is emitted for every loss type
     (``ce`` / ``kl`` / ``tv`` / ``e2e_tv``) reusing the loss's own vocab sweep, and is
-    ``None`` only on the legacy ``logits_fn`` CE path (no shared ``lm_head``) or when no
-    teacher (``target_final_hidden``) is available.
+    ``None`` only on the legacy ``logits_fn`` CE path (no shared ``lm_head``), when no
+    teacher (``target_final_hidden``) is available, or when ``compute_sampling_tv`` is
+    ``False``.
+
+    ``compute_sampling_tv`` gates the rejection-sampling TV metric. For ``ce`` (and the
+    ``vgrpo`` CE) the teacher distribution is otherwise unused, so the TV metric costs a
+    full extra teacher ``lm_head`` projection over the vocab. The behavior-log-prob
+    recompute (``return_old_logprob``) only needs ``ce_per_token`` and discards the TV, so
+    it passes ``False`` to skip that projection; training keeps it ``True`` so the
+    ``sampling_*`` metrics stay aligned across loss types every step.
     """
     from ..draft_loss import compute_token_loss_with_metrics
 
@@ -1105,7 +1121,7 @@ def _compute_token_loss(
         kl_direction=kl_direction,
         chunk_size=loss_chunk_size,
         backend=loss_backend,
-        compute_tv=True,
+        compute_tv=compute_sampling_tv,
     )
     return loss_per_token, pred_correct, ce_per_token, tv_per_token
 

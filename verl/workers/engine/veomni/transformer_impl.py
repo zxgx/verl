@@ -700,6 +700,20 @@ class VeOmniEngine(FSDPEngine):
         )
         log_gpu_memory_usage("After load base model", logger=logger)
 
+        # Qwen3.5's GatedDeltaNet (linear-attention) layers dispatch to FLA Triton
+        # kernels (l2norm / causal_conv1d / fused gated-(RMS)Norm) whose autotune key
+        # and a ``tl.constexpr`` both specialize on ``NB`` = a coarse bucket of the
+        # packed token count. ``NB`` is *unused inside the kernel bodies*, yet under
+        # RL (fixed #sequences per micro-batch ⇒ variable token count) it keeps
+        # crossing buckets and forces re-autotune + JIT recompile long past warmup.
+        # Swap in NB-free wrappers (numerically identical; single compilation) so
+        # linear-attention compilation is token-count-independent.
+        model_type = getattr(getattr(module, "config", None), "model_type", "") or ""
+        if model_type.startswith("qwen3_5"):
+            from verl.models.transformers.qwen3_5_nb_free_kernels import apply_qwen3_5_nb_free_kernel_patch
+
+            apply_qwen3_5_nb_free_kernel_patch()
+
         # Applies parallel strategies to the model.
         log_gpu_memory_usage("Before parallelize model", logger=logger)
         module = build_parallelize_model(
@@ -902,6 +916,16 @@ class VeOmniEngine(FSDPEngine):
         self._dflash_num_micro_batches = max(len(micro_batches), 1)
         self._mtp_num_micro_batches = self._dflash_num_micro_batches
 
+        # Open a DFlash lm_head cache scope for this pass: the base weights are constant
+        # across these micro-batches (the optimizer only steps between passes), so the
+        # branch all-gathers the shared (V, H) head once and reuses the clone instead of
+        # re-gathering per micro-batch. Cleared in the finally so a later weight update
+        # re-gathers. See monkey_patch._dflash_cached_lm_head.
+        dflash_lm_head_cache = self._dflash_present and hasattr(self.module, "_dflash_lm_head_full")
+        if dflash_lm_head_cache:
+            self.module._dflash_lm_head_full = None
+            self.module._dflash_lm_head_cache_on = True
+
         # Router replay state machine: decide RECORD vs REPLAY for this step.
         # RECORD: R2 compute_log_prob (forward_only=True).
         # REPLAY: R2 actor update, or R3 always (forward_only=True and False).
@@ -993,6 +1017,11 @@ class VeOmniEngine(FSDPEngine):
         finally:
             if rr_active:
                 self._router_replay.clear()
+            if dflash_lm_head_cache:
+                # Free the cached (V, H) head and close the scope so the next pass
+                # re-gathers against possibly-updated base weights.
+                self.module._dflash_lm_head_cache_on = False
+                self.module._dflash_lm_head_full = None
 
     def get_data_parallel_rank(self):
         return parallel_state.get_parallel_state().device_mesh.get_local_rank("dp")

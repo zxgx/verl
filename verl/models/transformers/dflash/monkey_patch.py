@@ -67,6 +67,35 @@ def _full_detach(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach()
 
 
+def _dflash_cached_lm_head(model: nn.Module, lm_weight: torch.Tensor) -> torch.Tensor:
+    """Full (all-gathered) detached ``lm_head`` weight, cached per fwd/bwd pass.
+
+    ``_full_detach`` runs ``full_tensor()`` on the FSDP-sharded ``(V, H)`` head, i.e. a
+    large all-gather across the DP mesh. ``_run_dflash_branch`` fires once per
+    micro-batch, so under the default (un-cached) path this collective is repeated for
+    every micro-batch of a step even though the base weights are identical across them
+    (the optimizer only steps *between* fwd/bwd passes).
+
+    When the engine opens a cache scope (``_dflash_lm_head_cache_on``) for the duration
+    of one ``forward_backward_batch`` -- where the base weights are provably constant --
+    we gather + clone once and reuse the clone for the remaining micro-batches, skipping
+    the repeat all-gather. The scope is cleared (tensor freed, flag reset) at the end of
+    the pass, so a later weight update (optimizer step / weight sync / reload) always
+    re-gathers. Outside a scope the behavior is byte-for-byte the original per-call
+    gather. The clone (rather than the raw ``full_tensor()`` view) is still required: the
+    chunked / triton loss kernels save this weight for their backward recompute after the
+    base FSDP unit has resharded and freed the all-gather buffer.
+    """
+    if getattr(model, "_dflash_lm_head_cache_on", False):
+        cached = getattr(model, "_dflash_lm_head_full", None)
+        if cached is not None:
+            return cached
+        full = _full_detach(lm_weight).clone()
+        model._dflash_lm_head_full = full
+        return full
+    return _full_detach(lm_weight).clone()
+
+
 def _stream_device() -> Optional[torch.device]:
     """Device that streamed weights must live on for CUDA-IPC weight sync."""
     if torch.cuda.is_available():
@@ -269,7 +298,7 @@ def _run_dflash_branch(model: nn.Module, output):
     # captured it (grad-free), so CE only pays the gather + a no-grad teacher projection
     # for the metric -- the loss math is unchanged.
     loss_type = getattr(cfg, "loss_type", "ce")
-    lm_head_weight = _full_detach(lm_weight).clone()
+    lm_head_weight = _dflash_cached_lm_head(model, lm_weight)
     target_final_hidden = None
     if getattr(model, "_dflash_final_hidden", None) is not None:
         target_final_hidden = _gather_final_hidden(model, inputs)
@@ -533,6 +562,12 @@ def apply_dflash_monkey_patch(
     # State + config carried on the instance.
     model._dflash_active = False
     model._dflash_inputs = None
+    # Per-forward/backward cache of the all-gathered base ``lm_head`` (see
+    # ``_dflash_cached_lm_head``). ``_on`` is opened by the engine for the scope of a
+    # single fwd/bwd pass (constant base weights across its micro-batches); default off
+    # keeps the un-cached (gather-every-call) behavior for other call paths.
+    model._dflash_lm_head_full = None
+    model._dflash_lm_head_cache_on = False
     model._dflash_cfg = dflash_config
     model._dflash_device = _normalize_device(device)
     model._dflash_export_config = draft_config

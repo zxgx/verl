@@ -13,11 +13,36 @@ seqlen_bucket_size=${seqlen_bucket_size:-1024}
 total_training_steps=${total_training_steps:-10}
 model_engine=veomni
 project_name=trial_debug
-exp_name=qwen3_5_4b_dflash_vgrpo
+exp_name=debug_vgrpo_8k
 # default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.cache/vgrpo/triton}
+export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$HOME/.cache/vgrpo/inductor}
+rm -rf $TORCHINDUCTOR_CACHE_DIR $TRITON_CACHE_DIR
+# ===================================== Profiler =====================================
+enable_profile=${enable_profile:-False}
+profile_steps=${profile_steps:-[2,3]}
+profile_ranks=${profile_ranks:-[0]}
+profile_contents=${profile_contents:-[cpu,cuda,stack]}
+profile_discrete=${profile_discrete:-True}
+profile_save_path=${profile_save_path:-logs/profile/${exp_name}}
 
+if [[ "$enable_profile" == "True" ]]; then
+    PROFILE_CONFIG="
+        global_profiler.tool=torch \
+        global_profiler.steps=$profile_steps \
+        global_profiler.save_path=$profile_save_path \
+        global_profiler.profile_continuous_steps=False \
+        actor_rollout_ref.actor.profiler.enable=True \
+        actor_rollout_ref.actor.profiler.all_ranks=False \
+        actor_rollout_ref.actor.profiler.ranks=$profile_ranks \
+        actor_rollout_ref.actor.profiler.tool_config.torch.contents=$profile_contents \
+        actor_rollout_ref.actor.profiler.tool_config.torch.discrete=$profile_discrete \
+        actor_rollout_ref.rollout.profiler.enable=False"
+else
+    PROFILE_CONFIG=""
+fi
 # ===================================== Algorithm =====================================
 adv_estimator=grpo
 loss_mode=gspo
@@ -59,12 +84,12 @@ test_files=$data_path/test.parquet
 
 actor_model_path=$model_path
 
-max_prompt_length=$((1024 * 1))
-max_response_length=$((1024 * 2))
+max_prompt_length=$((1024 * 2))
+max_response_length=$((1024 * 8))
 
-train_batch_size=4
-ppo_mini_batch_size=2
-n_resp_per_prompt=8
+train_batch_size=32
+ppo_mini_batch_size=8
+n_resp_per_prompt=4
 n_resp_per_prompt_val=1
 
 use_remove_padding=True
@@ -72,7 +97,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$((1024 * 24))
-ppo_micro_batch_size_per_gpu=1
+ppo_micro_batch_size_per_gpu=8
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="
@@ -148,13 +173,37 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
-    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=$ppo_micro_batch_size_per_gpu \
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
 
 DFLASH_ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.max_num_batched_tokens=$dflash_max_num_batched_tokens \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=$dflash_attention_backend"
 ROLLOUT_CONFIG="$ROLLOUT_CONFIG $DFLASH_ROLLOUT_CONFIG"
+
+# ===================================== Profiler =====================================
+enable_profile=${enable_profile:-True}
+profile_steps=${profile_steps:-[2,3]}
+profile_ranks=${profile_ranks:-[0]}
+profile_contents=${profile_contents:-[cpu,cuda,stack]}
+profile_discrete=${profile_discrete:-True}
+profile_save_path=${profile_save_path:-logs/profile/${exp_name}}
+
+if [[ "$enable_profile" == "True" ]]; then
+    PROFILE_CONFIG="
+        global_profiler.tool=torch \
+        global_profiler.steps=$profile_steps \
+        global_profiler.save_path=$profile_save_path \
+        global_profiler.profile_continuous_steps=False \
+        actor_rollout_ref.actor.profiler.enable=True \
+        actor_rollout_ref.actor.profiler.all_ranks=False \
+        actor_rollout_ref.actor.profiler.ranks=$profile_ranks \
+        actor_rollout_ref.actor.profiler.tool_config.torch.contents=$profile_contents \
+        actor_rollout_ref.actor.profiler.tool_config.torch.discrete=$profile_discrete \
+        actor_rollout_ref.rollout.profiler.enable=False"
+else
+    PROFILE_CONFIG=""
+fi
 ########################### parameter arrays ###########################
 
 CONFIG=(
@@ -200,6 +249,7 @@ EXTRA=(
     model_engine=$model_engine
     $ACTOR_CONFIG
     $ROLLOUT_CONFIG
+    $PROFILE_CONFIG
 )
 
 ########################### launch ###########################
