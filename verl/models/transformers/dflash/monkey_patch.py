@@ -536,10 +536,10 @@ def apply_dflash_monkey_patch(
     final_norm = _locate_final_norm(model)
     if final_norm is not None:
         model._dflash_hook_handles.append(final_norm.register_forward_hook(_make_final_hidden_hook(model)))
-    elif _dflash_loss_type in ("kl", "tv", "e2e_tv"):
+    elif _dflash_loss_type in ("kl", "tv", "e2e_tv", "gac", "e2e_gac"):
         raise RuntimeError(
-            "DFlash dflash.loss_type='kl'/'tv'/'e2e_tv' needs the base model's final norm to build "
-            "the teacher distribution, but it could not be located. Use loss_type='ce' or expose "
+            "DFlash dflash.loss_type='kl'/'tv'/'e2e_tv'/'gac'/'e2e_gac' needs the base model's final norm to "
+            "build the teacher distribution, but it could not be located. Use loss_type='ce' or expose "
             "a `.model.norm` / `.norm` module."
         )
 

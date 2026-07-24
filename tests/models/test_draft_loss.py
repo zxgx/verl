@@ -35,6 +35,8 @@ from verl.models.transformers.draft_loss import (
     compute_token_loss,
     compute_token_loss_with_metrics,
     e2e_multi_step_tv,
+    gac_loss,
+    gac_reference,
     kl_loss,
     kl_reference,
     student_argmax_and_ce,
@@ -90,6 +92,33 @@ def test_tv_forward_identity_and_range():
     assert (tv >= -1e-6).all() and (tv <= 1.0 + 1e-6).all()
 
 
+def test_gac_forward_identity_and_range():
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu", requires_grad=False)
+    p_t = (t_h @ t_w.T).float().softmax(-1)
+    # GAC loss = 1 - A_tau, A_tau = sum_v softmax(z_s / tau)_v * p_t(v).
+    for tau in (1.0, 0.5, 0.1):
+        g = ((s_h @ s_w.T).float() / tau).softmax(-1)
+        expected = 1.0 - (g * p_t).sum(-1)
+        torch.testing.assert_close(gac_reference(s_h, s_w, t_h, t_w, tau, 1.0), expected, atol=1e-5, rtol=1e-4)
+        gac = gac_reference(s_h, s_w, t_h, t_w, tau, 1.0)
+        assert (gac >= -1e-6).all() and (gac <= 1.0 + 1e-6).all()
+
+
+def test_gac_endpoints_serving_and_overlap():
+    """tau -> 0 recovers the greedy serving acceptance p_t(argmax p_s); tau = 1 gives
+    the overlap A_1 = sum_v p_s(v) p_t(v)."""
+    s_h, s_w, t_h, t_w, _ = _make_inputs("cpu", requires_grad=False)
+    p_s = (s_h @ s_w.T).float().softmax(-1)
+    p_t = (t_h @ t_w.T).float().softmax(-1)
+    # tau = 1: A_1 = <p_s, p_t>.
+    a1 = 1.0 - gac_reference(s_h, s_w, t_h, t_w, 1.0, 1.0)
+    torch.testing.assert_close(a1, (p_s * p_t).sum(-1), atol=1e-5, rtol=1e-4)
+    # tau -> 0: A_tau -> p_t(argmax p_s) (exact greedy serving acceptance).
+    a0 = 1.0 - gac_reference(s_h, s_w, t_h, t_w, 1e-4, 1.0)
+    greedy = p_t.gather(-1, p_s.argmax(-1, keepdim=True)).squeeze(-1)
+    torch.testing.assert_close(a0, greedy, atol=1e-4, rtol=1e-3)
+
+
 # --------------------------------------------------------------------------- #
 # Forward: chunked backend == reference across chunk sizes                    #
 # --------------------------------------------------------------------------- #
@@ -115,6 +144,13 @@ def test_chunked_forward_matches_reference(chunk_size):
         atol=1e-5,
         rtol=1e-4,
     )
+    for tau in (1.0, 0.3):
+        torch.testing.assert_close(
+            gac_loss(s_h, s_w, t_h, t_w, tau, 1.0, chunk_size=chunk_size, backend="chunked"),
+            gac_reference(s_h, s_w, t_h, t_w, tau, 1.0),
+            atol=1e-5,
+            rtol=1e-4,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -187,6 +223,15 @@ def test_tv_chunked_backward():
     )
 
 
+@pytest.mark.parametrize("tau", [1.0, 0.3])
+def test_gac_chunked_backward(tau):
+    _check_backend_grads(
+        lambda sh, sw, th, tw, ti: gac_reference(sh, sw, th, tw, tau, 1.0),
+        lambda sh, sw, th, tw, ti: gac_loss(sh, sw, th, tw, tau, 1.0, chunk_size=8, backend="chunked"),
+        seed=4,
+    )
+
+
 def test_teacher_tensors_do_not_receive_grad():
     s_h, s_w, t_h, t_w, _ = _make_inputs("cpu")
     t_h = t_h.clone().requires_grad_(True)
@@ -215,6 +260,12 @@ def test_compute_dispatch_matches_individual():
         compute_token_loss("tv", s_h, s_w, teacher_hidden=t_h, teacher_weight=t_w, backend="chunked"),
         tv_loss(s_h, s_w, t_h, t_w, backend="chunked"),
     )
+    torch.testing.assert_close(
+        compute_token_loss(
+            "gac", s_h, s_w, teacher_hidden=t_h, teacher_weight=t_w, temperature=0.5, backend="chunked"
+        ),
+        gac_loss(s_h, s_w, t_h, t_w, 0.5, 1.0, backend="chunked"),
+    )
 
 
 def test_compute_dispatch_validation():
@@ -225,7 +276,7 @@ def test_compute_dispatch_validation():
         compute_token_loss("kl", s_h, s_w, target_ids=None)  # missing teacher
     with pytest.raises(ValueError):
         compute_token_loss("bogus", s_h, s_w, teacher_hidden=t_h)
-    assert set(DRAFT_LOSS_TYPES) == {"ce", "kl", "tv"}
+    assert set(DRAFT_LOSS_TYPES) == {"ce", "kl", "tv", "gac"}
 
 
 def test_empty_input_returns_empty():
@@ -361,6 +412,28 @@ def test_triton_matches_reference_forward_backward(loss_type):
     else:
         test = tv_loss(s_h2, s_w2, t_h, t_w, backend="triton")
 
+    torch.testing.assert_close(test, ref, atol=1e-4, rtol=1e-3)
+
+    g = torch.randn_like(ref)
+    dh_ref, dw_ref = torch.autograd.grad((ref * g).sum(), (s_h, s_w))
+    dh_t, dw_t = torch.autograd.grad((test * g).sum(), (s_h2, s_w2))
+    torch.testing.assert_close(dh_t, dh_ref, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(dw_t, dw_ref, atol=1e-3, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
+@pytest.mark.parametrize("tau", [1.0, 0.3])
+def test_gac_triton_matches_reference_forward_backward(tau):
+    """The fused GAC triton kernel (MODE_GAC) matches ``gac_reference`` in both the
+    forward loss ``1 - A_tau`` and the d_hidden / d_weight gradients, at the annealed
+    student temperatures used at serving (tau=1 overlap start, tau=0.3 near-greedy)."""
+    device = "cuda"
+    s_h, s_w, t_h, t_w, _ = _make_inputs(device, seed=17)
+    ref = gac_reference(s_h, s_w, t_h, t_w, tau, 1.0)
+
+    s_h2 = s_h.detach().clone().requires_grad_(True)
+    s_w2 = s_w.detach().clone().requires_grad_(True)
+    test = gac_loss(s_h2, s_w2, t_h, t_w, tau, 1.0, backend="triton")
     torch.testing.assert_close(test, ref, atol=1e-4, rtol=1e-3)
 
     g = torch.randn_like(ref)
@@ -623,12 +696,13 @@ def test_with_metrics_triton_teacher_no_grad():
     assert tv is not None and not tv.requires_grad
 
 
-@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv", "gac", "e2e_gac"])
 def test_drafter_helpers_route_through_fused_metrics(loss_type):
     """Both drafter ``_compute_token_loss`` helpers (MTP + DFlash) return the fused
-    (loss, correct, ce, tv). ``e2e_tv`` is mapped to per-token ``tv`` internally, so it
-    must match the ``tv`` loss; the metrics always match ``student_argmax_and_ce``. The
-    returned per-token TV (for tv / e2e_tv) is the loss itself, and ``None`` otherwise."""
+    (loss, correct, ce, tv). ``e2e_tv`` maps to per-token ``tv`` and ``e2e_gac`` to
+    per-token ``gac`` internally, so they must match those per-token losses; the metrics
+    always match ``student_argmax_and_ce`` and the returned per-token TV metric is the
+    standard d_TV (grad-free) for every loss type."""
     from verl.models.transformers.dflash.online import _compute_token_loss as dflash_ctl
     from verl.models.transformers.mtp.online import _compute_token_loss as mtp_ctl
 
@@ -640,13 +714,15 @@ def test_drafter_helpers_route_through_fused_metrics(loss_type):
     kept_label_indices = torch.randint(1, 60, (m_loc,))
     target_final_hidden = torch.randn(80, H)
 
-    per_token_type = "tv" if loss_type == "e2e_tv" else loss_type
+    per_token_type = {"e2e_tv": "tv", "e2e_gac": "gac"}.get(loss_type, loss_type)
     teacher_idx = (kept_label_indices - 1).clamp(min=0)
     th = target_final_hidden.index_select(0, teacher_idx)
     if per_token_type == "ce":
         ref_loss_fn = lambda x: ce_loss(x, s_w, kept_targets, chunk_size=8, backend="chunked")
     elif per_token_type == "kl":
         ref_loss_fn = lambda x: kl_loss(x, s_w, th, s_w, "forward", chunk_size=8, backend="chunked")
+    elif per_token_type == "gac":
+        ref_loss_fn = lambda x: gac_loss(x, s_w, th, s_w, 1.0, 1.0, chunk_size=8, backend="chunked")
     else:
         ref_loss_fn = lambda x: tv_loss(x, s_w, th, s_w, chunk_size=8, backend="chunked")
 

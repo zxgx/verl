@@ -31,6 +31,14 @@ can be swapped via config (e.g. ``DFlashConfig.loss_type``):
   speculative sampling the per-token acceptance probability is exactly
   ``1 - TV(p_s, p_t)``, so TV directly optimizes acceptance and (unlike the
   log-ratio in KL) has a logit-gradient bounded by 1 with no tail blow-up.
+* ``gac`` -- greedy-acceptance loss ``1 - A_tau`` with the temperature-relaxed
+  greedy acceptance ``A_tau = sum_v softmax(z_s / tau)_v * p_t(v)``. Unlike ``tv``
+  (which is the *sampled*-draft acceptance) this targets the acceptance of a
+  **greedy** (argmax) drafter under the verifier's rejection sampling: as
+  ``tau -> 0`` it recovers the exact serving objective ``p_t(arg max p_s)``. Its
+  gradient is a softmax policy-gradient concentrated on the head candidates that
+  compete for the argmax slot (see :func:`gac_reference`). Returned as the distance
+  ``1 - A_tau`` so it composes into the multi-step chain exactly like ``tv``.
 
 All functions operate on the packed format::
 
@@ -83,12 +91,15 @@ __all__ = [
     "ce_reference",
     "kl_reference",
     "tv_reference",
+    "gac_reference",
     "ce_loss",
     "kl_loss",
     "tv_loss",
+    "gac_loss",
     "ce_loss_triton",
     "kl_loss_triton",
     "tv_loss_triton",
+    "gac_loss_triton",
     "is_triton_available",
     "compute_token_loss",
     "compute_token_loss_with_metrics",
@@ -97,7 +108,7 @@ __all__ = [
     "e2e_multi_step_tv",
 ]
 
-DRAFT_LOSS_TYPES = ("ce", "kl", "tv")
+DRAFT_LOSS_TYPES = ("ce", "kl", "tv", "gac")
 
 _DEFAULT_CHUNK = 1024
 
@@ -180,6 +191,40 @@ def tv_reference(
         t_p = t_logits.softmax(dim=-1)
     s_p = s_logits.softmax(dim=-1)
     return 0.5 * (s_p - t_p).abs().sum(dim=-1)
+
+
+def gac_reference(
+    s_h: torch.Tensor,
+    s_w: torch.Tensor,
+    t_h: torch.Tensor,
+    t_w: torch.Tensor,
+    s_tau: float = 1.0,
+    t_tau: float = 1.0,
+) -> torch.Tensor:
+    r"""Per-token greedy-acceptance (GAC) loss ``1 - A_tau``. Returns ``(M,)`` fp32.
+
+    ``A_tau = sum_v softmax(z_s / s_tau)_v * p_t(v)`` is the temperature-relaxed
+    *greedy-draft* acceptance rate (arXiv:2606.12370): as ``s_tau -> 0`` the student
+    softmax collapses to ``onehot(argmax z_s)`` and ``A_tau -> p_t(arg max p_s)`` -- the
+    exact single-step acceptance of a **greedy** drafter under the verifier's rejection
+    sampling (one-hot proposal ``q(x*) = 1`` makes ``min(1, p_t/q) = p_t(x*)``). This
+    differs from ``tv`` (``1 - d_TV = sum_v min(p_s, p_t)``), which is the *sampled*-draft
+    acceptance. The gradient (w.r.t. the pre-tau logit ``z_j``) is the softmax
+    policy-gradient with baseline ``A_tau``::
+
+        d(1 - A_tau) / d z_j = (g_j / s_tau) * (A_tau - p_t(j)),   g = softmax(z_s / s_tau)
+
+    so only head candidates (non-negligible ``g_j``) that beat the current expected
+    acceptance are pushed. The loss is returned as the "distance" ``1 - A_tau`` (like
+    ``d_TV``) so it composes into the multi-step acceptance chain via
+    :func:`e2e_multi_step_tv` (``alpha = 1 - (1 - A_tau) = A_tau``). Teacher tensors are
+    detached.
+    """
+    s_logits = _logits_chunk(s_h, s_w, s_tau)
+    with torch.no_grad():
+        t_p = _logits_chunk(t_h.detach(), t_w.detach(), t_tau).softmax(dim=-1)
+    g = s_logits.softmax(dim=-1)
+    return 1.0 - (g * t_p).sum(dim=-1)
 
 
 # --------------------------------------------------------------------------- #
@@ -348,6 +393,47 @@ class _TVFn(torch.autograd.Function):
         return d_s_h, d_s_w, None, None, None, None, None
 
 
+class _GACFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, s_h, s_w, t_h, t_w, s_tau, t_tau, chunk_size):  # type: ignore[override]
+        M = s_h.shape[0]
+        loss = s_h.new_zeros(M, dtype=torch.float32)
+        with torch.no_grad():
+            for start in range(0, M, chunk_size):
+                end = min(start + chunk_size, M)
+                g = _logits_chunk(s_h[start:end], s_w, s_tau).softmax(dim=-1)
+                t_p = _logits_chunk(t_h[start:end], t_w, t_tau).softmax(dim=-1)
+                loss[start:end] = 1.0 - (g * t_p).sum(dim=-1)
+        ctx.save_for_backward(s_h, s_w, t_h, t_w)
+        ctx.s_tau, ctx.t_tau, ctx.chunk_size = float(s_tau), float(t_tau), int(chunk_size)
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_loss):  # type: ignore[override]
+        s_h, s_w, t_h, t_w = ctx.saved_tensors
+        s_tau, t_tau, chunk_size = ctx.s_tau, ctx.t_tau, ctx.chunk_size
+        M, H = s_h.shape
+        V = s_w.shape[0]
+        need_dh, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_dh or need_dw):
+            return None, None, None, None, None, None, None
+        d_s_h = torch.zeros_like(s_h) if need_dh else None
+        d_s_w_acc = torch.zeros(V, H, device=s_w.device, dtype=torch.float32) if need_dw else None
+        with torch.no_grad():
+            for start in range(0, M, chunk_size):
+                end = min(start + chunk_size, M)
+                g = _logits_chunk(s_h[start:end], s_w, s_tau).softmax(dim=-1)
+                t_p = _logits_chunk(t_h[start:end], t_w, t_tau).softmax(dim=-1)
+                # d(1 - A_tau)/d(z/s_tau)_j = g_j * (A_tau - p_t(j)); the / s_tau below
+                # converts the softmax-input gradient to the pre-tau logit gradient.
+                a_tau = (g * t_p).sum(dim=-1, keepdim=True)
+                d_logit = g * (a_tau - t_p)
+                d_logit = d_logit * (grad_loss[start:end, None] / s_tau)
+                _accumulate_hidden_weight_grads(d_logit, s_h[start:end], s_w, d_s_h, slice(start, end), d_s_w_acc)
+        d_s_w = d_s_w_acc.to(s_w.dtype) if d_s_w_acc is not None else None
+        return d_s_h, d_s_w, None, None, None, None, None
+
+
 # --------------------------------------------------------------------------- #
 # Triton fast path                                                             #
 #                                                                              #
@@ -365,6 +451,7 @@ _MODE_CE = 0
 _MODE_KL_FWD = 1
 _MODE_KL_REV = 2
 _MODE_TV = 3
+_MODE_GAC = 4
 
 
 def is_triton_available() -> bool:
@@ -490,7 +577,18 @@ if _TRITON_AVAILABLE:
                 g = 0.5 * _sign(p_s - p_t)
                 g_bar += tl.sum(tl.where(mask, p_s * g, 0.0), axis=0)
 
-        # --- pass 2: loss accumulation (KL/TV) + per-logit gradient ---
+        # GAC needs A_tau = sum_v p_s * p_t for its gradient (the REINFORCE baseline),
+        # a full-row reduction like TV's g_bar / reverse-KL's rkl.
+        a_gac = 0.0
+        if (MODE == 4) and COMPUTE_GRAD:
+            for off in range(0, V, BLOCK_V):
+                cols = off + tl.arange(0, BLOCK_V)
+                mask = cols < V
+                p_s = tl.exp(tl.load(s_row + cols, mask=mask, other=-float("inf")) - s_lse)
+                p_t = tl.exp(tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse)
+                a_gac += tl.sum(tl.where(mask, p_s * p_t, 0.0), axis=0)
+
+        # --- pass 2: loss accumulation (KL/TV/GAC) + per-logit gradient ---
         # The rejection-sampling acceptance metric rides this same sweep when
         # COMPUTE_TV: tv_acc = 0.5 * sum_v |p_s - p_t| = d_TV(p_s, p_t) (== 1 - accept).
         # For KL it reuses the teacher probs already loaded for the loss; for CE it loads
@@ -523,14 +621,22 @@ if _TRITON_AVAILABLE:
                     p_t = tl.exp(lp_t)
                     tv_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
                 d = p_s * ((lp_s - lp_t) - rkl)
-            else:  # TV: 0.5 sum |p_s - p_t|
+            elif MODE == 3:  # TV: 0.5 sum |p_s - p_t|
                 p_t = tl.exp(tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse)
                 loss_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
                 d = p_s * (0.5 * _sign(p_s - p_t) - g_bar)
+            else:  # GAC: A_tau = sum p_s * p_t ; loss = 1 - A_tau
+                p_t = tl.exp(tl.load(t_row + cols, mask=mask, other=-float("inf")) - t_lse)
+                loss_acc += tl.sum(tl.where(mask, p_s * p_t, 0.0), axis=0)
+                if COMPUTE_TV:
+                    tv_acc += tl.sum(tl.where(mask, 0.5 * tl.abs(p_s - p_t), 0.0), axis=0)
+                d = p_s * (a_gac - p_t)
             if COMPUTE_GRAD:
                 tl.store(d_logit_ptr + row * stride_t + cols, (d * go) / s_tau, mask=mask)
 
-        if MODE != 0:
+        if MODE == 4:  # GAC loss is 1 - A_tau (A_tau accumulated into loss_acc above)
+            tl.store(loss_ptr + row, 1.0 - loss_acc)
+        elif MODE != 0:
             tl.store(loss_ptr + row, loss_acc)
         if COMPUTE_TV:
             tl.store(metric_tv_ptr + row, tv_acc)
@@ -763,6 +869,12 @@ def tv_loss_triton(s_h, s_w, t_h, t_w, s_tau=1.0, t_tau=1.0, chunk_size=_DEFAULT
     return _TritonFn.apply(s_h, s_w, t_h, t_w, dummy_tgt, _MODE_TV, s_tau, t_tau, chunk_size)
 
 
+def gac_loss_triton(s_h, s_w, t_h, t_w, s_tau=1.0, t_tau=1.0, chunk_size=_DEFAULT_CHUNK):
+    _require_triton()
+    dummy_tgt = torch.zeros(s_h.shape[0], dtype=torch.int64, device=s_h.device)
+    return _TritonFn.apply(s_h, s_w, t_h, t_w, dummy_tgt, _MODE_GAC, s_tau, t_tau, chunk_size)
+
+
 # --------------------------------------------------------------------------- #
 # Public per-loss wrappers                                                     #
 # --------------------------------------------------------------------------- #
@@ -790,6 +902,14 @@ def tv_loss(s_h, s_w, t_h, t_w, s_tau=1.0, t_tau=1.0, chunk_size=_DEFAULT_CHUNK,
     if backend == "triton":
         return tv_loss_triton(s_h, s_w, t_h.detach(), t_w.detach(), s_tau, t_tau, chunk_size)
     return _TVFn.apply(s_h, s_w, t_h.detach(), t_w.detach(), s_tau, t_tau, chunk_size)
+
+
+def gac_loss(s_h, s_w, t_h, t_w, s_tau=1.0, t_tau=1.0, chunk_size=_DEFAULT_CHUNK, backend="chunked"):
+    if backend == "torch":
+        return gac_reference(s_h, s_w, t_h, t_w, s_tau, t_tau)
+    if backend == "triton":
+        return gac_loss_triton(s_h, s_w, t_h.detach(), t_w.detach(), s_tau, t_tau, chunk_size)
+    return _GACFn.apply(s_h, s_w, t_h.detach(), t_w.detach(), s_tau, t_tau, chunk_size)
 
 
 def compute_token_loss(
@@ -848,6 +968,10 @@ def compute_token_loss(
         )
     if loss_type == "tv":
         return tv_loss(
+            student_hidden, lm_head_weight, teacher_hidden, t_w, temperature, teacher_temperature, chunk_size, backend
+        )
+    if loss_type == "gac":
+        return gac_loss(
             student_hidden, lm_head_weight, teacher_hidden, t_w, temperature, teacher_temperature, chunk_size, backend
         )
     raise ValueError(f"Unknown draft loss_type {loss_type!r}; expected one of {DRAFT_LOSS_TYPES}")
@@ -928,6 +1052,8 @@ def compute_token_loss_with_metrics(
             t_h = teacher_hidden.detach()
             if loss_type == "kl":
                 mode = _MODE_KL_FWD if kl_direction == "forward" else _MODE_KL_REV
+            elif loss_type == "gac":
+                mode = _MODE_GAC
             else:  # tv
                 mode = _MODE_TV
             kernel_tv = want_tv and not reuse_tv_from_loss  # tv loss reuses the loss value

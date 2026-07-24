@@ -253,7 +253,7 @@ def test_no_supervised_positions_returns_zero():
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv", "gac", "e2e_gac"])
 @pytest.mark.parametrize("num_steps", [1, 3])
 def test_loss_variants_forward_backward(loss_type, num_steps):
     torch.manual_seed(5)

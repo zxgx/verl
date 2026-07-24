@@ -389,10 +389,10 @@ def _distill_forward_kwargs(device, draft, embed, lm_weight, loss_type, backend)
     )
 
 
-@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "e2e_tv", "gac", "e2e_gac"])
 @pytest.mark.parametrize("backend", ["chunked", "torch"])
 def test_distillation_loss_forward_backward_cpu(loss_type, backend):
-    """CE/KL/TV/e2e_tv losses produce a finite loss, the new metrics, and draft (not teacher) grads."""
+    """CE/KL/TV/e2e_tv/gac/e2e_gac losses produce a finite loss, the metrics, and draft (not teacher) grads."""
     device = torch.device("cpu")
     draft, embed, lm_weight, _ = _build_modules(device)
     draft.train()
@@ -496,9 +496,9 @@ def test_ce_loss_backend_matches_dense_native_cpu(backend):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="triton backend requires CUDA")
-@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv"])
+@pytest.mark.parametrize("loss_type", ["ce", "kl", "tv", "gac"])
 def test_distillation_loss_triton_backend_gpu(loss_type):
-    """End-to-end KL/TV through dflash_train_forward on the triton backend matches chunked."""
+    """End-to-end KL/TV/GAC through dflash_train_forward on the triton backend matches chunked."""
     device = torch.device("cuda")
     draft, embed, lm_weight, _ = _build_modules(device)
     draft.eval()

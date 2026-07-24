@@ -764,10 +764,12 @@ def dflash_train_forward(
                 device=device,
             )
             return _old_logprob_return(grid), {}
-        if loss_type == "e2e_tv":
-            # End-to-end multi-step TV: compose per-step TV into the per-block
-            # acceptance-length objective (Eq. 13). The fixed position decay is
-            # intentionally bypassed -- e2e TV carries its own dynamic weighting.
+        if loss_type in ("e2e_tv", "e2e_gac"):
+            # End-to-end multi-step composition: fold the per-step distance
+            # (``e2e_tv`` -> d_TV, ``e2e_gac`` -> 1 - A_tau) into the per-block
+            # acceptance-length objective (Eq. 13), ``alpha = 1 - distance``. The fixed
+            # position decay is intentionally bypassed -- the chain carries its own
+            # dynamic weighting.
             numerator, weight_sum = _aggregate_e2e_tv(
                 tv_per_token=loss_per_token,
                 keep_idx=keep_idx,
@@ -1098,12 +1100,18 @@ def _compute_token_loss(
     if target_final_hidden is not None:
         teacher_idx = (kept_label_indices - 1).clamp(min=0)
         teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
-    if loss_type in ("kl", "tv", "e2e_tv") and teacher_hidden is None:
+    if loss_type in ("kl", "tv", "e2e_tv", "gac", "e2e_gac") and teacher_hidden is None:
         raise ValueError(f"DFlash loss_type={loss_type!r} requires target_final_hidden (base final hidden states).")
 
-    # e2e_tv supervises per-step TV; the multi-step block composition (Eq. 13) is
-    # applied by the caller. Here we just produce the per-position TV distances.
-    per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
+    # e2e_tv / e2e_gac supervise a per-step distance; the multi-step block composition
+    # (Eq. 13) is applied by the caller. Here we just produce the per-position distance:
+    # ``tv`` -> d_TV, ``gac`` -> 1 - A_tau (both feed the acceptance chain as ``1 - alpha``).
+    if loss_type == "e2e_tv":
+        per_token_loss_type = "tv"
+    elif loss_type == "e2e_gac":
+        per_token_loss_type = "gac"
+    else:
+        per_token_loss_type = loss_type
     # Fused loss + (argmax-correct, hard-CE, TV) metrics: for the triton backend the
     # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
     # projection (the old separate ``student_argmax_and_ce`` pass). ``compute_tv`` emits

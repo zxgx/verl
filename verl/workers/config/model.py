@@ -86,10 +86,16 @@ class DFlashConfig(BaseConfig):
             arXiv:2606.12370 Eq. 13): it composes the per-step TV distances within
             a block into ``1 - (1/gamma) sum_j prod_{i<=j} (1 - d_TV_i)``, directly
             optimizing the (rejection-sampling) acceptance *length* rather than an
-            independently decayed per-position TV. The ``kl`` / ``tv`` / ``e2e_tv``
-            paths capture the base model's final pre-logit hidden state and reuse
-            the shared (detached) ``lm_head`` to form the teacher distribution, so
-            no extra teacher model is needed.
+            independently decayed per-position TV. ``"gac"`` / ``"e2e_gac"`` are the
+            greedy-acceptance analogues of ``tv`` / ``e2e_tv``: they optimize
+            ``A_tau = sum_v softmax(z_s / loss_temperature)_v p_t(v)``, the acceptance
+            of a *greedy* (argmax) drafter, which as ``loss_temperature -> 0`` recovers
+            the exact serving objective ``p_t(arg max p_s)`` (use ``loss_temperature``
+            as the draft sampling temperature tau, e.g. annealed 1.0 -> 0.3). The
+            ``kl`` / ``tv`` / ``e2e_tv`` / ``gac`` / ``e2e_gac`` paths capture the base
+            model's final pre-logit hidden state and reuse the shared (detached)
+            ``lm_head`` to form the teacher distribution, so no extra teacher model is
+            needed.
         kl_direction: ``"forward"`` (``KL(p_t||p_s)``, mode-covering, default) or
             ``"reverse"`` (``KL(p_s||p_t)``, mode-seeking). Used only for
             ``loss_type="kl"``.
@@ -203,9 +209,10 @@ class DFlashConfig(BaseConfig):
     drafter_weight_prefix: str = "dflash_drafter."
 
     def __post_init__(self):
-        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv", "vgrpo"):
+        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv", "gac", "e2e_gac", "vgrpo"):
             raise ValueError(
-                f"dflash.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv', 'vgrpo'), got {self.loss_type!r}"
+                "dflash.loss_type must be one of "
+                f"('ce', 'kl', 'tv', 'e2e_tv', 'gac', 'e2e_gac', 'vgrpo'), got {self.loss_type!r}"
             )
         if self.kl_direction not in ("forward", "reverse"):
             raise ValueError(f"dflash.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
@@ -277,10 +284,14 @@ class MtpConfig(BaseConfig):
         loss_type: ``"ce"`` (hard-label cross-entropy against the realized next
             token, the classic MTP objective), ``"kl"`` / ``"tv"`` (distill the base
             policy's next-token distribution so the head tracks the target during
-            RL drift; TV is the exact per-token acceptance objective) or
+            RL drift; TV is the exact *sampled*-draft acceptance objective),
             ``"e2e_tv"`` (end-to-end multi-step TV that composes the per-depth TV
             distances into the acceptance-length objective; only meaningful when
-            ``num_speculative_tokens > 1`` so more than one token is drafted).
+            ``num_speculative_tokens > 1``), or ``"gac"`` / ``"e2e_gac"`` (the
+            greedy-draft acceptance analogues optimizing
+            ``A_tau = sum_v softmax(z_s / loss_temperature)_v p_t(v)``, which as
+            ``loss_temperature -> 0`` recovers the serving objective
+            ``p_t(arg max p_s)``).
         kl_direction: ``"forward"`` / ``"reverse"`` for ``loss_type="kl"``.
         e2e_tv_reduce_granularity: ``"block"`` (default, mean over draft blocks --
             matches the per-draft-attempt deployment metric) or ``"token"`` (weight
@@ -364,8 +375,10 @@ class MtpConfig(BaseConfig):
     num_speculative_tokens: int = 1
 
     def __post_init__(self):
-        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv"):
-            raise ValueError(f"mtp.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv'), got {self.loss_type!r}")
+        if self.loss_type not in ("ce", "kl", "tv", "e2e_tv", "gac", "e2e_gac"):
+            raise ValueError(
+                f"mtp.loss_type must be one of ('ce', 'kl', 'tv', 'e2e_tv', 'gac', 'e2e_gac'), got {self.loss_type!r}"
+            )
         if self.kl_direction not in ("forward", "reverse"):
             raise ValueError(f"mtp.kl_direction must be 'forward' or 'reverse', got {self.kl_direction!r}")
         if self.e2e_tv_reduce_granularity not in ("block", "token"):

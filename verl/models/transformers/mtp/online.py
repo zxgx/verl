@@ -291,7 +291,7 @@ def mtp_train_forward(
         module_sp_size, module_sp_rank, module_sp_group = 1, 0, None
         pos_local = position_ids
 
-    is_e2e = loss_type == "e2e_tv"
+    is_e2e = loss_type in ("e2e_tv", "e2e_gac")
     # The rejection-sampling acceptance metrics (alpha = 1 - d_TV) need a teacher
     # distribution, available for every loss type (incl. ce) when the shared lm_head and
     # base final hidden are provided. It rides the loss's own vocab sweep (see
@@ -590,10 +590,17 @@ def _compute_token_loss(
     if target_final_hidden is not None:
         teacher_idx = (kept_label_indices - 1).clamp(min=0)
         teacher_hidden = target_final_hidden.index_select(0, teacher_idx).detach()
-    if loss_type in ("kl", "tv", "e2e_tv") and teacher_hidden is None:
+    if loss_type in ("kl", "tv", "e2e_tv", "gac", "e2e_gac") and teacher_hidden is None:
         raise ValueError(f"mtp loss_type={loss_type!r} requires target_final_hidden (base hidden states).")
 
-    per_token_loss_type = "tv" if loss_type == "e2e_tv" else loss_type
+    # ``e2e_tv`` -> per-step d_TV, ``e2e_gac`` -> per-step 1 - A_tau; both feed the
+    # acceptance chain (Eq. 13) as ``1 - alpha`` via :func:`e2e_multi_step_tv`.
+    if loss_type == "e2e_tv":
+        per_token_loss_type = "tv"
+    elif loss_type == "e2e_gac":
+        per_token_loss_type = "gac"
+    else:
+        per_token_loss_type = loss_type
     # Fused loss + (argmax-correct, hard-CE, TV) metrics: for the triton backend the
     # metrics ride along the loss kernel's vocab sweep instead of a second lm_head
     # projection (the old separate ``student_argmax_and_ce`` pass). ``compute_tv`` emits
