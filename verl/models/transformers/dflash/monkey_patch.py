@@ -303,6 +303,21 @@ def _run_dflash_branch(model: nn.Module, output):
     if getattr(model, "_dflash_final_hidden", None) is not None:
         target_final_hidden = _gather_final_hidden(model, inputs)
 
+    # Student softmax temperature (tau) for gac / e2e_gac, annealed as the global
+    # step advances (constant | cosine). The engine threads global_step /
+    # total_training_steps onto ``_dflash_inputs``; when absent (default 0) the
+    # schedule holds the initial ``loss_temperature``. A hard floor inside
+    # ``scheduled_temperature`` keeps tau > 0 so the 1/tau gac gradient stays finite.
+    from ..draft_loss import scheduled_temperature
+
+    loss_temperature = scheduled_temperature(
+        initial=getattr(cfg, "loss_temperature", 1.0),
+        minimum=getattr(cfg, "loss_temperature_min", 0.0),
+        scheduler=getattr(cfg, "loss_temperature_scheduler", "constant"),
+        step=int(inputs.get("global_step", 0) or 0),
+        total_steps=int(inputs.get("total_training_steps", 0) or 0),
+    )
+
     loss, metrics = dflash_train_forward(
         draft_transformer=model.dflash_draft,
         input_ids=input_ids_flat,
@@ -328,7 +343,7 @@ def _run_dflash_branch(model: nn.Module, output):
         target_final_hidden=target_final_hidden,
         kl_direction=getattr(cfg, "kl_direction", "forward"),
         e2e_tv_reduce_granularity=getattr(cfg, "e2e_tv_reduce_granularity", "block"),
-        loss_temperature=getattr(cfg, "loss_temperature", 1.0),
+        loss_temperature=loss_temperature,
         loss_teacher_temperature=getattr(cfg, "loss_teacher_temperature", 1.0),
         loss_backend=getattr(cfg, "loss_backend", "chunked"),
         loss_chunk_size=getattr(cfg, "loss_chunk_size", 1024),
@@ -347,6 +362,10 @@ def _run_dflash_branch(model: nn.Module, output):
     if loss is None:
         return None, {}
 
+    # Surface the (possibly annealed) student temperature alongside the other
+    # actor/dflash/* metrics so the schedule is visible in the training logs.
+    if isinstance(metrics, dict):
+        metrics["dflash/loss_temperature"] = float(loss_temperature)
     return cfg.loss_coef * loss, metrics
 
 

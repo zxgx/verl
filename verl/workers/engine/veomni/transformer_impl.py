@@ -1418,7 +1418,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # so no output_hidden_states plumbing is required here. Active during
         # training (update) and during the vgrpo behavior-log-prob recompute that
         # piggybacks on the forward-only actor log-prob pass.
-        if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):
+        if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):  # optimize: no execution in super method
             self._set_dflash_inputs(micro_batch, output_args)
 
         # MTP: hand the patched base forward the packed per-sample inputs it needs.
@@ -1569,6 +1569,12 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             "sp_group": sp_group,
             "sp_size": sp_size,
             "sp_rank": sp_rank,
+            # Progress along the run, used by the draft branch to anneal the gac /
+            # e2e_gac student temperature (loss_temperature_scheduler). global_step is
+            # threaded from the trainer as non-tensor meta; absent (e.g. RL co-train)
+            # it defaults to 0 so the schedule simply holds the initial temperature.
+            "global_step": int(tu.get_non_tensor_data(data=micro_batch, key="global_step", default=0)),
+            "total_training_steps": int(getattr(self.optimizer_config, "total_training_steps", 0) or 0),
         }
 
     def _maybe_compute_dflash_loss(

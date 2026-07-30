@@ -174,8 +174,15 @@ dflash:
   # step count gamma, i.e. a per-step mean matching the ce/kl/tv reduction).
   e2e_tv_reduce_granularity: block
   # Student / teacher softmax temperatures for the kl / tv distillation losses.
+  # loss_temperature is the INITIAL student temperature tau; it may be annealed.
   loss_temperature: 1.0
   loss_teacher_temperature: 1.0
+  # Student-temperature (tau) schedule for gac / e2e_gac: "constant" (hold
+  # loss_temperature) or "cosine" (anneal loss_temperature -> loss_temperature_min
+  # over total_training_steps). A hard floor keeps tau > 0 so the 1/tau gac gradient
+  # scaling stays finite even when loss_temperature_min is ~0.
+  loss_temperature_scheduler: constant
+  loss_temperature_min: 0.0
   # Loss backend: "chunked" (memory-efficient autograd, default), "torch", "triton".
   loss_backend: chunked
   # Vocab-streaming token chunk size for the chunked / triton backends.

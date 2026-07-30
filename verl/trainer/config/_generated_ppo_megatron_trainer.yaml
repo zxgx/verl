@@ -470,6 +470,8 @@ actor_rollout_ref:
       e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
+      loss_temperature_scheduler: constant
+      loss_temperature_min: 0.0
       loss_backend: chunked
       loss_chunk_size: 1024
       vgrpo_agg_mode: token-mean
@@ -745,6 +747,8 @@ critic:
       e2e_tv_reduce_granularity: block
       loss_temperature: 1.0
       loss_teacher_temperature: 1.0
+      loss_temperature_scheduler: constant
+      loss_temperature_min: 0.0
       loss_backend: chunked
       loss_chunk_size: 1024
       vgrpo_agg_mode: token-mean

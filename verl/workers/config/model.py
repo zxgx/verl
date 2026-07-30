@@ -111,7 +111,20 @@ class DFlashConfig(BaseConfig):
             ``ce`` / ``kl`` / ``tv`` losses (useful for apples-to-apples loss-variant
             comparisons and steadier normalization under variable block counts).
         loss_temperature / loss_teacher_temperature: student / teacher softmax
-            temperatures for the distillation losses.
+            temperatures for the distillation losses. ``loss_temperature`` is the
+            *initial* student temperature ``tau``; it can be annealed over training
+            (see ``loss_temperature_scheduler``).
+        loss_temperature_scheduler: schedule for the student temperature ``tau`` as
+            the global step advances (``gac`` / ``e2e_gac``). ``"constant"`` (default)
+            holds ``loss_temperature`` for the whole run; ``"cosine"`` half-cosine
+            anneals it from ``loss_temperature`` down to ``loss_temperature_min`` over
+            ``total_training_steps``, sharpening the relaxed acceptance ``A_tau``
+            toward the greedy (argmax) serving objective while keeping a warm,
+            well-conditioned start. See :func:`draft_loss.scheduled_temperature`.
+        loss_temperature_min: floor the cosine schedule anneals ``tau`` toward
+            (ignored by ``"constant"``). A hard internal floor
+            (``draft_loss.TEMPERATURE_FLOOR``) still applies so the ``1 / tau`` gac
+            gradient scaling never blows up / collapses when this is set to ~0.
         loss_backend: ``"chunked"`` (default, memory-efficient autograd), ``"torch"``
             (materialized reference) or ``"triton"`` (fused kernel; falls back is
             the caller's responsibility). All three are numerically equivalent.
@@ -149,6 +162,13 @@ class DFlashConfig(BaseConfig):
     e2e_tv_reduce_granularity: str = "block"
     loss_temperature: float = 1.0
     loss_teacher_temperature: float = 1.0
+    # Student-temperature (``tau``) annealing for gac / e2e_gac (see
+    # draft_loss.scheduled_temperature): "constant" (hold loss_temperature) or
+    # "cosine" (anneal loss_temperature -> loss_temperature_min over
+    # total_training_steps). A hard floor keeps tau > 0 so the 1/tau gac gradient
+    # scaling stays finite even when loss_temperature_min is ~0.
+    loss_temperature_scheduler: str = "constant"
+    loss_temperature_min: float = 0.0
     loss_backend: str = "chunked"
     loss_chunk_size: int = 1024
 
@@ -219,6 +239,18 @@ class DFlashConfig(BaseConfig):
         if self.e2e_tv_reduce_granularity not in ("block", "token"):
             raise ValueError(
                 f"dflash.e2e_tv_reduce_granularity must be 'block' or 'token', got {self.e2e_tv_reduce_granularity!r}"
+            )
+        if self.loss_temperature_scheduler not in ("constant", "cosine"):
+            raise ValueError(
+                "dflash.loss_temperature_scheduler must be 'constant' or 'cosine', "
+                f"got {self.loss_temperature_scheduler!r}"
+            )
+        if self.loss_temperature_min < 0.0:
+            raise ValueError(f"dflash.loss_temperature_min must be >= 0, got {self.loss_temperature_min!r}")
+        if self.loss_temperature_scheduler == "cosine" and self.loss_temperature_min > self.loss_temperature:
+            raise ValueError(
+                "dflash.loss_temperature_min must be <= loss_temperature for the cosine schedule "
+                f"(got min={self.loss_temperature_min!r} > initial={self.loss_temperature!r})"
             )
         if self.vgrpo_agg_mode not in ("token-mean", "seq-mean-token-mean"):
             raise ValueError(

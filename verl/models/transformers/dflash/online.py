@@ -98,7 +98,7 @@ def build_rmpad_advantages(
     (i.e. no policy-gradient signal) when the shapes cannot be reconciled.
     """
     device = cu_seqlens.device
-    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)  # optimize: direct pass
     resp_sel = loss_mask_flat > 0.5
     if getattr(advantages, "is_nested", False):
         adv_vals = advantages.values().reshape(-1).float()
@@ -163,15 +163,15 @@ def build_rmpad_block_grid(
     """
     device = cu_seqlens.device
     block_size = padded_grid.shape[-1]
-    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)  # optimize: direct pass
     resp_sel = loss_mask_flat > 0.5
     total_lens = cu_seqlens.diff()
-    response_lens = torch.minimum(response_mask.sum(dim=-1).to(total_lens.dtype), total_lens)
+    response_lens = torch.minimum(response_mask.sum(dim=-1).to(total_lens.dtype), total_lens)  # optimize: o need to clamp
     bsz = response_lens.numel()
     read_row = torch.repeat_interleave(torch.arange(bsz, device=device), response_lens)
     read_col = torch.cat([torch.arange(int(n.item()), device=device) for n in response_lens]) if bsz else (
         torch.zeros(0, dtype=torch.long, device=device)
-    )
+    )   # optimize: torch.arange(total_nnz) - torch.repeat_interleave(cu_seqlens[:bsz], response_lens)
     grid = torch.zeros(total_nnz, block_size, dtype=torch.float32, device=device)
     if int(resp_sel.sum().item()) == read_row.shape[0]:
         grid[resp_sel] = padded_grid.to(device, torch.float32)[read_row, read_col]
@@ -266,10 +266,10 @@ def _sample_anchor_blocks(cu_seqlens, loss_mask, block_size, num_anchors, device
     sample_end = cu_seqlens[1:].view(bsz, 1).expand(bsz, max_n).contiguous()
 
     return (
-        anchor_abs.reshape(-1),
-        sample_start.reshape(-1),
-        sample_end.reshape(-1),
-        keep.reshape(-1),
+        anchor_abs.reshape(-1),    # (bsz * num_anchor,)
+        sample_start.reshape(-1),  # (bsz * num_anchor,)
+        sample_end.reshape(-1),    # (bsz * num_anchor,)
+        keep.reshape(-1),          # (bsz * num_anchor,)
     )
 
 
@@ -696,14 +696,14 @@ def dflash_train_forward(
     flat_hidden = last_hidden.reshape(-1, last_hidden.size(-1))  # (N_own*block_size, H)
 
     # --- labels: block position k predicts input_ids[anchor + k] ---
-    label_offsets = torch.arange(block_size, device=device).view(1, -1)
+    label_offsets = torch.arange(block_size, device=device).view(1, -1)  # optimize: = offsets
     label_indices = anchor_abs.view(-1, 1) + label_offsets  # (N_own, block_size) absolute
     valid_label = label_indices < sample_end.view(-1, 1)
     safe_label_indices = label_indices.clamp(max=total_nnz - 1)
     target_ids = input_ids[safe_label_indices]  # (N_own, block_size)
 
     # Supervised rows: valid block * in-bounds * exclude anchor (k=0) * response token.
-    pos_in_block = torch.arange(block_size, device=device).view(1, -1)
+    pos_in_block = torch.arange(block_size, device=device).view(1, -1)  # optimize: = offsets
     eval_mask = keep.view(-1, 1) & valid_label & (pos_in_block > 0) & (loss_mask[safe_label_indices] > 0.5)
     weight = eval_mask.float()
     if loss_decay_gamma is not None and loss_decay_gamma > 0:

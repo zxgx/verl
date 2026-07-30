@@ -1591,6 +1591,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "sp_group": sp_group,
             "sp_size": sp_size,
             "sp_rank": sp_rank,
+            "global_step": int(tu.get_non_tensor_data(data=micro_batch, key="global_step", default=0)),
+            "total_training_steps": int(getattr(self.optimizer_config, "total_training_steps", 0) or 0),
         }
 
     def _maybe_compute_dflash_loss(self, *, raw_output, forward_only, **kwargs):

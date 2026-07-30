@@ -13,10 +13,33 @@ seqlen_bucket_size=${seqlen_bucket_size:-1024}
 total_training_steps=${total_training_steps:-100}
 model_engine=veomni
 project_name=geo3k_sync
-exp_name=qwen3_5_35b_a3b_baseline
+exp_name=baseline
 default_local_dir=${default_local_dir:-/mnt/hdfs/__MERLIN_USER_DIR__/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 
+# ===================================== Profiler =====================================
+enable_profile=${enable_profile:-True}
+profile_steps=${profile_steps:-[15,17]}
+profile_ranks=${profile_ranks:-[0]}
+profile_contents=${profile_contents:-[cpu,cuda,stack]}
+profile_discrete=${profile_discrete:-False}
+profile_save_path=${profile_save_path:-${default_local_dir}/profile}
+
+if [[ "$enable_profile" == "True" ]]; then
+    PROFILE_CONFIG="
+        global_profiler.tool=torch \
+        global_profiler.steps=$profile_steps \
+        global_profiler.save_path=$profile_save_path \
+        global_profiler.profile_continuous_steps=False \
+        actor_rollout_ref.actor.profiler.enable=True \
+        actor_rollout_ref.actor.profiler.all_ranks=False \
+        actor_rollout_ref.actor.profiler.ranks=$profile_ranks \
+        actor_rollout_ref.actor.profiler.tool_config.torch.contents=$profile_contents \
+        actor_rollout_ref.actor.profiler.tool_config.torch.discrete=$profile_discrete \
+        actor_rollout_ref.rollout.profiler.enable=False"
+else
+    PROFILE_CONFIG=""
+fi
 # ===================================== Algorithm =====================================
 adv_estimator=grpo
 loss_mode=gspo
@@ -45,9 +68,9 @@ actor_model_path=$model_path
 max_prompt_length=$((1024 * 2))
 max_response_length=$((1024 * 8))
 
-train_batch_size=128
-ppo_mini_batch_size=16
-n_resp_per_prompt=8
+train_batch_size=32
+ppo_mini_batch_size=32
+n_resp_per_prompt=4
 n_resp_per_prompt_val=1
 
 use_remove_padding=True
@@ -112,8 +135,10 @@ ROLLOUT_CONFIG="
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
-    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False"
+    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=$ppo_micro_batch_size_per_gpu \
+    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=flash_attn \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.all2all_backend=deepep_low_latency"
 ########################### parameter arrays ###########################
 
 CONFIG=(
@@ -147,7 +172,7 @@ TRAINER=(
     trainer.n_gpus_per_node=8
     trainer.nnodes=$nnodes
     trainer.val_before_train=False
-    trainer.log_val_generations=100
+    trainer.log_val_generations=10
     trainer.save_freq=-1
     trainer.test_freq=10
     trainer.total_epochs=10
@@ -158,6 +183,7 @@ EXTRA=(
     model_engine=$model_engine
     $ACTOR_CONFIG
     $ROLLOUT_CONFIG
+    $PROFILE_CONFIG
 )
 
 ########################### launch ###########################

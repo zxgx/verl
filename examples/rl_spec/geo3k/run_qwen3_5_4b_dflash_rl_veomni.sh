@@ -19,7 +19,7 @@ default_local_dir=${default_local_dir:-checkpoints/${project_name}/${exp_name}}
 export NCCL_DEBUG=WARN
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.cache/vgrpo/triton}
 export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$HOME/.cache/vgrpo/inductor}
-rm -rf $TORCHINDUCTOR_CACHE_DIR $TRITON_CACHE_DIR
+# rm -rf $TORCHINDUCTOR_CACHE_DIR $TRITON_CACHE_DIR
 # ===================================== Profiler =====================================
 enable_profile=${enable_profile:-False}
 profile_steps=${profile_steps:-[2,3]}
@@ -85,10 +85,10 @@ test_files=$data_path/test.parquet
 actor_model_path=$model_path
 
 max_prompt_length=$((1024 * 2))
-max_response_length=$((1024 * 8))
+max_response_length=$((1024 * 4))
 
-train_batch_size=32
-ppo_mini_batch_size=8
+train_batch_size=8
+ppo_mini_batch_size=2
 n_resp_per_prompt=4
 n_resp_per_prompt_val=1
 
@@ -97,7 +97,7 @@ use_dynamic_bsz=False
 
 # ===================================== Training =====================================
 actor_max_token_len_per_gpu=$((1024 * 24))
-ppo_micro_batch_size_per_gpu=8
+ppo_micro_batch_size_per_gpu=2
 
 # VeOmni config
 ACTOR_VEOMNI_CONFIG="
@@ -204,6 +204,16 @@ if [[ "$enable_profile" == "True" ]]; then
 else
     PROFILE_CONFIG=""
 fi
+# ===================================== Ray Debugger =====================================
+enable_ray_debug=${enable_ray_debug:-True}
+ray_debug_nccl_timeout=${ray_debug_nccl_timeout:-100000}
+
+if [[ "$enable_ray_debug" == "True" ]]; then
+    export RAY_DEBUG=1
+    RAY_DEBUG_CONFIG="actor_rollout_ref.nccl_timeout=$ray_debug_nccl_timeout"
+else
+    RAY_DEBUG_CONFIG=""
+fi
 ########################### parameter arrays ###########################
 
 CONFIG=(
@@ -250,6 +260,7 @@ EXTRA=(
     $ACTOR_CONFIG
     $ROLLOUT_CONFIG
     $PROFILE_CONFIG
+    $RAY_DEBUG_CONFIG
 )
 
 ########################### launch ###########################

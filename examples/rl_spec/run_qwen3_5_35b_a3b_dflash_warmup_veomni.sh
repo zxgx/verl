@@ -56,6 +56,7 @@ dflash_max_num_batched_tokens=${dflash_max_num_batched_tokens:-32768}
 dflash_attention_backend=${dflash_attention_backend:-flash_attn}
 dflash_loss_type=${dflash_loss_type:-e2e_tv}
 dflash_kl_direction=${dflash_kl_direction:-forward}
+dflash_loss_temperature=${dflash_loss_temperature:-1.0}
 dflash_e2e_tv_reduce_granularity=${dflash_e2e_tv_reduce_granularity:-token}
 dflash_loss_backend=${dflash_loss_backend:-triton}
 # ===================================== Data =====================================
@@ -92,6 +93,7 @@ DFLASH_CONFIG=(
     model.dflash.weight_decay=$dflash_weight_decay
     model.dflash.loss_type=$dflash_loss_type
     model.dflash.kl_direction=$dflash_kl_direction
+    model.dflash.loss_temperature=$dflash_loss_temperature
     model.dflash.loss_backend=$dflash_loss_backend
     model.dflash.method=dflash
     model.dflash.num_speculative_tokens=$dflash_num_speculative_tokens

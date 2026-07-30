@@ -83,9 +83,9 @@ test_files=$data_path/test.parquet
 actor_model_path=$model_path
 
 max_prompt_length=$((1024 * 2))
-max_response_length=$((1024 * 8))
+max_response_length=$((1024 * 4))
 
-train_batch_size=32
+train_batch_size=8
 ppo_mini_batch_size=8
 n_resp_per_prompt=4
 n_resp_per_prompt_val=1

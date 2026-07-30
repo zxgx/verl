@@ -71,6 +71,7 @@ Three interchangeable backends are provided and verified equal in the unit tests
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -106,11 +107,80 @@ __all__ = [
     "student_argmax_and_ce",
     "student_teacher_tv",
     "e2e_multi_step_tv",
+    "scheduled_temperature",
+    "TEMPERATURE_SCHEDULERS",
+    "TEMPERATURE_FLOOR",
 ]
 
 DRAFT_LOSS_TYPES = ("ce", "kl", "tv", "gac")
 
 _DEFAULT_CHUNK = 1024
+
+# Supported schedules for the annealed student softmax temperature (see
+# :func:`scheduled_temperature`).
+TEMPERATURE_SCHEDULERS = ("constant", "cosine")
+
+# Hard floor on the student softmax temperature ``tau``. The ``gac`` / ``e2e_gac``
+# per-logit gradient scales as ``1 / tau`` (``d_logit = p_s * (A_tau - p_t) / tau``,
+# see :func:`gac_reference`), so ``tau == 0`` would divide by zero, and ``tau -> 0``
+# collapses ``softmax(z / tau)`` to a one-hot whose gradient is identically zero --
+# the update then vanishes regardless of correctness. Clamping ``tau`` at this floor
+# keeps the ``1 / tau`` scaling finite and leaves a usable (non-collapsed) gradient
+# even when the annealing target ``loss_temperature_min`` is configured at ~0.
+TEMPERATURE_FLOOR = 1e-2
+
+
+def scheduled_temperature(
+    initial: float,
+    minimum: float,
+    scheduler: str,
+    step: int,
+    total_steps: int,
+    floor: float = TEMPERATURE_FLOOR,
+) -> float:
+    r"""Anneal the student softmax temperature ``tau`` as the global step advances.
+
+    Mirrors an LR schedule but for the ``gac`` / ``e2e_gac`` greedy-acceptance loss's
+    student temperature ``loss_temperature`` (the ``tau`` in
+    ``A_tau = sum_v softmax(z_s / tau)_v p_t(v)``). Two schedules are supported:
+
+    * ``"constant"``: always returns ``initial`` (the legacy static behavior).
+    * ``"cosine"``: half-cosine decay from ``initial`` at ``step == 0`` down to
+      ``minimum`` at ``step >= total_steps``::
+
+          tau(t) = minimum + (initial - minimum) * 0.5 * (1 + cos(pi * t / total_steps))
+
+      Annealing ``tau`` high -> low sharpens the relaxed acceptance ``A_tau`` toward
+      the true greedy (argmax) serving objective ``p_t(arg max p_s)`` over training,
+      while the warm (high-``tau``) start keeps the early gradient well-conditioned.
+
+    The returned temperature is clamped at ``floor`` (see :data:`TEMPERATURE_FLOOR`)
+    so ``tau`` stays strictly positive even when ``minimum`` is ~0: the gac gradient
+    scales as ``1 / tau`` and a zero (or vanishing) ``tau`` would blow up / kill it.
+
+    Args:
+        initial: temperature at the start of training (the configured
+            ``loss_temperature``).
+        minimum: floor the cosine schedule anneals toward (``loss_temperature_min``).
+            Ignored by the constant schedule.
+        scheduler: ``"constant"`` or ``"cosine"``.
+        step: current global training step (0-indexed progress along the schedule).
+        total_steps: total scheduled steps (the cosine period). Non-positive values
+            degrade gracefully to ``initial``.
+        floor: hard lower bound applied to the result.
+
+    Returns:
+        The temperature ``tau`` to use for this step (float, ``>= floor``).
+    """
+    if scheduler not in TEMPERATURE_SCHEDULERS:
+        raise ValueError(f"loss_temperature_scheduler must be one of {TEMPERATURE_SCHEDULERS}, got {scheduler!r}")
+    if scheduler == "cosine" and total_steps > 0:
+        progress = min(max(float(step) / float(total_steps), 0.0), 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        tau = minimum + (initial - minimum) * cosine
+    else:  # constant, or a degenerate (<=0) horizon we cannot anneal over
+        tau = initial
+    return max(float(tau), float(floor))
 
 
 def _logits_chunk(h: torch.Tensor, w: torch.Tensor, tau: float) -> torch.Tensor:

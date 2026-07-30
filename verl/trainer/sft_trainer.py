@@ -415,7 +415,14 @@ class SFTTrainer:
                 # this is necessary. Otherwise, it is interpreted as NonTensorStack
                 batch_seqlens_ntd = NonTensorData(batch_seqlens)
 
-                tu.assign_non_tensor(data, update_lr_scheduler=True, global_token_num=batch_seqlens_ntd)
+                tu.assign_non_tensor(
+                    data,
+                    update_lr_scheduler=True,
+                    global_token_num=batch_seqlens_ntd,
+                    # Threaded to the DFlash draft branch so it can anneal the gac /
+                    # e2e_gac student temperature as the global step advances.
+                    global_step=global_step,
+                )
 
                 # start profile in SPMD mode
                 if global_step == self.start_profile_step:
