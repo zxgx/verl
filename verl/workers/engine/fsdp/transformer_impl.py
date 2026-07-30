@@ -1212,6 +1212,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        # Entropy is differentiable only because RL uses it as a loss term (the entropy
+        # bonus in ``ppo_loss``). Callers that only log it -- e.g. the SFT trainer's
+        # ``train/entropy`` -- set this False so the softmax over the vocab is not taped
+        # for backward and log-probs keep their in-place gradient, which is what makes
+        # the metric affordable at large vocab x packed-sequence sizes.
+        entropy_requires_grad = tu.get_non_tensor_data(data=micro_batch, key="entropy_requires_grad", default=True)
         calculate_sum_pi_squared = tu.get_non_tensor_data(
             data=micro_batch, key="calculate_sum_pi_squared", default=False
         )
@@ -1256,7 +1262,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 inplace_backward = True
-                if calculate_entropy:
+                if calculate_entropy and entropy_requires_grad:
                     inplace_backward = False
                 log_probs = logprobs_from_logits(
                     logits=logits_rmpad,
@@ -1266,7 +1272,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # compute entropy
                 if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
+                    if not entropy_requires_grad:
+                        with torch.no_grad():
+                            entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+                    elif not self.engine_config.entropy_checkpointing:
                         entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
                     else:
                         entropy_rmpad = torch.utils.checkpoint.checkpoint(
@@ -1339,7 +1348,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 logits.div_(temperature.clamp(min=1e-8).to(logits.dtype))
 
                 if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
+                    if not entropy_requires_grad:
+                        with torch.no_grad():
+                            entropy = verl_F.entropy_from_logits(logits)
+                    elif not self.engine_config.entropy_checkpointing:
                         entropy = verl_F.entropy_from_logits(logits)
                     else:
                         entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)

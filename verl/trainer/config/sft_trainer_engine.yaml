@@ -65,6 +65,12 @@ trainer:
   total_training_steps: null
   logger: [ 'console', 'wandb' ]
   seed: 1
+
+  # Log the token-mean predictive entropy of the supervised positions as
+  # `train/entropy`, alongside `train/loss`. Off by default: it costs one extra
+  # softmax over the vocabulary per micro-batch.
+  calculate_entropy: False
+
   save_freq: -1
   test_freq: -1
   max_ckpt_to_keep: null  # Maximum number of checkpoints to keep, set to null to keep all

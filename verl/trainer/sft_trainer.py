@@ -388,6 +388,11 @@ class SFTTrainer:
             "global_batch_size": self.global_batch_size,
             "pad_mode": self.config.data.pad_mode,
             "pad_token_id": self.model_config.tokenizer.pad_token_id,
+            # Have the engine emit per-token entropy so ``sft_loss`` can log
+            # ``train/entropy``. It is never part of the SFT objective, so ask for the
+            # non-differentiable form (see ``entropy_requires_grad`` in the engine).
+            "calculate_entropy": self.config.trainer.get("calculate_entropy", False),
+            "entropy_requires_grad": False,
         }
 
         train_time = 0
@@ -445,7 +450,7 @@ class SFTTrainer:
                     metrics = _reduce_engine_metrics(metrics)
 
                     # TODO: we can actual accumulate metrics for N steps and perform aggregate metrics
-                    for k in ["loss", "grad_norm", "grad_step_skipped", "lr", "mfu"]:
+                    for k in ["loss", "grad_norm", "grad_step_skipped", "lr", "mfu", "entropy"]:
                         if k in metrics.keys():
                             value = metrics.pop(k)
                             metrics[f"train/{k}"] = value
