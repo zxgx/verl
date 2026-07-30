@@ -40,7 +40,10 @@ from verl.models.transformers.dflash.dflash_model import DFlashDraftTransformer
 from verl.models.transformers.dflash.online import (
     _aggregate_e2e_tv,
     _packed_position_ids,
+    build_rmpad_advantages,
     build_rmpad_block_grid,
+    build_rmpad_loss_mask,
+    build_rmpad_response_layout,
     create_dflash_sdpa_mask_packed,
     dflash_train_forward,
     unpack_response_blocks,
@@ -658,15 +661,35 @@ def test_dflash_block_grid_pack_unpack_roundtrip_cpu():
     # Random grid, zeroed on prompt (non-response) rows to mirror the recompute output.
     torch.manual_seed(3)
     grid_full = torch.randn(total_nnz, block_size, device=device)
-    from verl.models.transformers.dflash.online import build_rmpad_loss_mask
-
-    resp_sel = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz) > 0.5
+    loss_mask_flat, resp_sel, response_lens = build_rmpad_response_layout(
+        response_mask, cu_seqlens, total_nnz
+    )
+    torch.testing.assert_close(loss_mask_flat, build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz))
+    torch.testing.assert_close(response_lens, torch.tensor(resp_lens, device=device))
     grid_full[~resp_sel] = 0.0
 
     padded = unpack_response_blocks(grid_full, response_mask, cu_seqlens)
     assert padded.shape == (2, max_resp, block_size)
-    repacked = build_rmpad_block_grid(padded, response_mask, cu_seqlens, total_nnz)
+    repacked = build_rmpad_block_grid(
+        padded,
+        response_mask,
+        cu_seqlens,
+        total_nnz,
+        resp_sel=resp_sel,
+        response_lens=response_lens,
+    )
     torch.testing.assert_close(repacked, grid_full)
+
+    advantages = torch.arange(response_mask.numel(), dtype=torch.float32, device=device).reshape_as(response_mask)
+    packed_default = build_rmpad_advantages(advantages, response_mask, cu_seqlens, total_nnz)
+    packed_reused = build_rmpad_advantages(
+        advantages,
+        response_mask,
+        cu_seqlens,
+        total_nnz,
+        resp_sel=resp_sel,
+    )
+    torch.testing.assert_close(packed_reused, packed_default)
 
 
 def test_vgrpo_old_logprob_recompute_shape_cpu():

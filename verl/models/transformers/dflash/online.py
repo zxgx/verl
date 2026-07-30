@@ -61,13 +61,10 @@ except ImportError:  # pragma: no cover
 # --------------------------------------------------------------------------- #
 
 
-def build_rmpad_loss_mask(response_mask: torch.Tensor, cu_seqlens: torch.Tensor, total_nnz: int) -> torch.Tensor:
-    """Convert a padded ``(B, resp_len)`` response mask into a packed ``(total_nnz,)`` mask.
-
-    Each sample contributes ``prompt_len`` zeros followed by ``response_len`` ones,
-    matching the packed (remove-padding) ``input_ids`` layout. Falls back to an
-    all-response mask if the lengths disagree (defensive).
-    """
+def build_rmpad_response_layout(
+    response_mask: torch.Tensor, cu_seqlens: torch.Tensor, total_nnz: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build the packed response mask, selector, and per-sample response lengths."""
     device = cu_seqlens.device
     total_lens = cu_seqlens.diff()
     response_lens = response_mask.sum(dim=-1).to(total_lens.dtype)
@@ -77,8 +74,25 @@ def build_rmpad_loss_mask(response_mask: torch.Tensor, cu_seqlens: torch.Tensor,
     counts = torch.stack([prompt_lens, response_lens], dim=1).flatten()
     loss_mask_flat = torch.repeat_interleave(values, counts)
     if loss_mask_flat.numel() != total_nnz:
-        return torch.ones(total_nnz, dtype=torch.float32, device=device)
-    return loss_mask_flat.float()
+        loss_mask_flat = torch.ones(total_nnz, dtype=torch.float32, device=device)
+        response_lens = total_lens
+    else:
+        loss_mask_flat = loss_mask_flat.float()
+        # Keep the existing defensive bound until the RL input pipeline explicitly
+        # asserts that every response length is no larger than its packed sequence.
+        response_lens = torch.minimum(response_lens, total_lens)
+    return loss_mask_flat, loss_mask_flat > 0.5, response_lens
+
+
+def build_rmpad_loss_mask(response_mask: torch.Tensor, cu_seqlens: torch.Tensor, total_nnz: int) -> torch.Tensor:
+    """Convert a padded ``(B, resp_len)`` response mask into a packed ``(total_nnz,)`` mask.
+
+    Each sample contributes ``prompt_len`` zeros followed by ``response_len`` ones,
+    matching the packed (remove-padding) ``input_ids`` layout. Falls back to an
+    all-response mask if the lengths disagree (defensive).
+    """
+    loss_mask_flat, _, _ = build_rmpad_response_layout(response_mask, cu_seqlens, total_nnz)
+    return loss_mask_flat
 
 
 def build_rmpad_advantages(
@@ -86,6 +100,8 @@ def build_rmpad_advantages(
     response_mask: torch.Tensor,
     cu_seqlens: torch.Tensor,
     total_nnz: int,
+    *,
+    resp_sel: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Scatter a padded/nested ``(B, resp_len)`` advantage tensor into packed ``(total_nnz,)``.
 
@@ -98,8 +114,8 @@ def build_rmpad_advantages(
     (i.e. no policy-gradient signal) when the shapes cannot be reconciled.
     """
     device = cu_seqlens.device
-    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)  # optimize: direct pass
-    resp_sel = loss_mask_flat > 0.5
+    if resp_sel is None:
+        _, resp_sel, _ = build_rmpad_response_layout(response_mask, cu_seqlens, total_nnz)
     if getattr(advantages, "is_nested", False):
         adv_vals = advantages.values().reshape(-1).float()
     else:
@@ -129,22 +145,16 @@ def unpack_response_blocks(
     device = grid_full.device
     block_size = grid_full.shape[-1]
     total_nnz = grid_full.shape[0]
-    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
-    resp_sel = loss_mask_flat > 0.5
-    total_lens = cu_seqlens.diff()
-    response_lens = torch.minimum(
-        response_mask.sum(dim=-1).to(total_lens.dtype), total_lens
-    )  # per-sample real response length
+    _, resp_sel, response_lens = build_rmpad_response_layout(response_mask, cu_seqlens, total_nnz)
     max_resp = int(response_lens.max().item()) if response_lens.numel() else 0
     bsz = response_lens.numel()
     padded = torch.zeros(bsz, max_resp, block_size, dtype=grid_full.dtype, device=device)
     resp_rows = grid_full[resp_sel]  # (num_resp_tokens, block_size), sample-major order
-    write_col = torch.cat([torch.arange(int(n.item()), device=device) for n in response_lens]) if bsz else (
-        torch.zeros(0, dtype=torch.long, device=device)
-    )
-    write_row = torch.repeat_interleave(torch.arange(bsz, device=device), response_lens)
-    if resp_rows.shape[0] == write_row.shape[0]:
-        padded[write_row, write_col] = resp_rows
+    response_cols = torch.arange(max_resp, device=device).view(1, -1).expand(bsz, -1)
+    valid_response = response_cols < response_lens.view(-1, 1)
+    write_row = torch.arange(bsz, device=device).view(-1, 1).expand(-1, max_resp)[valid_response]
+    write_col = response_cols[valid_response]
+    padded[write_row, write_col] = resp_rows
     return padded
 
 
@@ -153,6 +163,9 @@ def build_rmpad_block_grid(
     response_mask: torch.Tensor,
     cu_seqlens: torch.Tensor,
     total_nnz: int,
+    *,
+    resp_sel: Optional[torch.Tensor] = None,
+    response_lens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Scatter a padded ``(B, max_resp_len, block_size)`` grid into packed ``(total_nnz, block_size)``.
 
@@ -163,18 +176,16 @@ def build_rmpad_block_grid(
     """
     device = cu_seqlens.device
     block_size = padded_grid.shape[-1]
-    loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)  # optimize: direct pass
-    resp_sel = loss_mask_flat > 0.5
-    total_lens = cu_seqlens.diff()
-    response_lens = torch.minimum(response_mask.sum(dim=-1).to(total_lens.dtype), total_lens)  # optimize: o need to clamp
+    if resp_sel is None or response_lens is None:
+        _, resp_sel, response_lens = build_rmpad_response_layout(response_mask, cu_seqlens, total_nnz)
     bsz = response_lens.numel()
-    read_row = torch.repeat_interleave(torch.arange(bsz, device=device), response_lens)
-    read_col = torch.cat([torch.arange(int(n.item()), device=device) for n in response_lens]) if bsz else (
-        torch.zeros(0, dtype=torch.long, device=device)
-    )   # optimize: torch.arange(total_nnz) - torch.repeat_interleave(cu_seqlens[:bsz], response_lens)
+    max_resp = padded_grid.shape[1]
+    response_cols = torch.arange(max_resp, device=device).view(1, -1).expand(bsz, -1)
+    valid_response = response_cols < response_lens.view(-1, 1)
+    read_row = torch.arange(bsz, device=device).view(-1, 1).expand(-1, max_resp)[valid_response]
+    read_col = response_cols[valid_response]
     grid = torch.zeros(total_nnz, block_size, dtype=torch.float32, device=device)
-    if int(resp_sel.sum().item()) == read_row.shape[0]:
-        grid[resp_sel] = padded_grid.to(device, torch.float32)[read_row, read_col]
+    grid[resp_sel] = padded_grid.to(device, torch.float32)[read_row, read_col]
     return grid
 
 
@@ -696,18 +707,16 @@ def dflash_train_forward(
     flat_hidden = last_hidden.reshape(-1, last_hidden.size(-1))  # (N_own*block_size, H)
 
     # --- labels: block position k predicts input_ids[anchor + k] ---
-    label_offsets = torch.arange(block_size, device=device).view(1, -1)  # optimize: = offsets
-    label_indices = anchor_abs.view(-1, 1) + label_offsets  # (N_own, block_size) absolute
+    label_indices = anchor_abs.view(-1, 1) + offsets  # (N_own, block_size) absolute
     valid_label = label_indices < sample_end.view(-1, 1)
     safe_label_indices = label_indices.clamp(max=total_nnz - 1)
     target_ids = input_ids[safe_label_indices]  # (N_own, block_size)
 
     # Supervised rows: valid block * in-bounds * exclude anchor (k=0) * response token.
-    pos_in_block = torch.arange(block_size, device=device).view(1, -1)  # optimize: = offsets
-    eval_mask = keep.view(-1, 1) & valid_label & (pos_in_block > 0) & (loss_mask[safe_label_indices] > 0.5)
+    eval_mask = keep.view(-1, 1) & valid_label & (offsets > 0) & (loss_mask[safe_label_indices] > 0.5)
     weight = eval_mask.float()
     if loss_decay_gamma is not None and loss_decay_gamma > 0:
-        weight = weight * torch.exp(-(pos_in_block - 1).clamp(min=0).float() / loss_decay_gamma)
+        weight = weight * torch.exp(-(offsets - 1).clamp(min=0).float() / loss_decay_gamma)
 
     # Run the loss only on supervised rows: at large vocab the anchor row, padded
     # blocks and non-response tokens are a large fraction we should never matmul.

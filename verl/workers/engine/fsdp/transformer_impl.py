@@ -1201,9 +1201,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         # Stash the packed inputs the (gradient-isolated) DFlash draft branch needs.
         # Only when training the draft and the branch is active (skipped during eval /
-        # log-prob passes). VeOmniEngineWithLMHead calls super() here and then re-sets
-        # the same inputs from its own override; the assignment is idempotent (same
-        # output_args, same tensors), so the veomni RL path is unaffected.
+        # plain log-prob passes). VeOmni inherits this staging path as well.
         if getattr(self, "_dflash_train_enabled", False) and getattr(self.module, "_dflash_active", False):
             self._set_dflash_inputs(micro_batch, output_args)
 
@@ -1516,10 +1514,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         total_nnz = input_ids_flat.numel()
 
         response_mask = micro_batch.get("response_mask", None)
+        resp_sel = None
+        response_lens = None
         if response_mask is not None:
-            from verl.models.transformers.dflash import build_rmpad_loss_mask
+            from verl.models.transformers.dflash import build_rmpad_response_layout
 
-            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, total_nnz)
+            loss_mask_flat, resp_sel, response_lens = build_rmpad_response_layout(
+                response_mask, cu_seqlens, total_nnz
+            )
         else:
             loss_mask = micro_batch.get("loss_mask", None)
             if loss_mask is None:
@@ -1556,7 +1558,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 )
             from verl.models.transformers.dflash import build_rmpad_advantages
 
-            advantages_flat = build_rmpad_advantages(advantages, response_mask, cu_seqlens, total_nnz)
+            advantages_flat = build_rmpad_advantages(
+                advantages,
+                response_mask,
+                cu_seqlens,
+                total_nnz,
+                resp_sel=resp_sel,
+            )
 
         # For the update, reconstruct the sequence-aligned behavior tensor recomputed on the
         # actor log-prob pass -- carried per-response-token like ``advantages`` -- into
@@ -1570,7 +1578,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if old_logp_padded is not None and response_mask is not None:
                 from verl.models.transformers.dflash import build_rmpad_block_grid
 
-                packed = build_rmpad_block_grid(old_logp_padded, response_mask, cu_seqlens, total_nnz)
+                packed = build_rmpad_block_grid(
+                    old_logp_padded,
+                    response_mask,
+                    cu_seqlens,
+                    total_nnz,
+                    resp_sel=resp_sel,
+                    response_lens=response_lens,
+                )
                 old_logp_flat = packed[:, :-1].contiguous()
                 anchor_mask_flat = packed[:, -1].contiguous()
 

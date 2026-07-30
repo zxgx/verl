@@ -42,7 +42,11 @@ from verl.utils.ulysses import (
     set_ulysses_sequence_parallel_group,
 )
 from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
-from verl.models.transformers.dflash import apply_dflash_monkey_patch, build_rmpad_loss_mask
+from verl.models.transformers.dflash import (
+    apply_dflash_monkey_patch,
+    build_rmpad_loss_mask,
+    build_rmpad_response_layout,
+)
 from verl.models.transformers.mtp import apply_mtp_monkey_patch
 from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
 
@@ -1412,15 +1416,6 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         self._apply_veomni_input_transforms(model_inputs, micro_batch)
 
-        # DFlash: hand the patched base forward the packed per-sample inputs it
-        # needs (the draft branch reads them off the module). Capture hooks
-        # installed by the patch collect the base hidden states during forward,
-        # so no output_hidden_states plumbing is required here. Active during
-        # training (update) and during the vgrpo behavior-log-prob recompute that
-        # piggybacks on the forward-only actor log-prob pass.
-        if self._dflash_train_enabled and getattr(self.module, "_dflash_active", False):  # optimize: no execution in super method
-            self._set_dflash_inputs(micro_batch, output_args)
-
         # MTP: hand the patched base forward the packed per-sample inputs it needs.
         if self._mtp_train_enabled and getattr(self.module, "_mtp_active", False):
             self._set_mtp_inputs(micro_batch, output_args)
@@ -1492,8 +1487,12 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # packed per-token `loss_mask` (1 on the supervised/assistant tokens) that is
         # already the per-token target mask the draft wants, so it's used verbatim.
         response_mask = micro_batch.get("response_mask", None)
+        resp_sel = None
+        response_lens = None
         if response_mask is not None:
-            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+            loss_mask_flat, resp_sel, response_lens = build_rmpad_response_layout(
+                response_mask, cu_seqlens, input_ids_flat.numel()
+            )
         else:
             loss_mask = micro_batch.get("loss_mask", None)
             if loss_mask is None:
@@ -1531,7 +1530,11 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             from verl.models.transformers.dflash import build_rmpad_advantages
 
             advantages_flat = build_rmpad_advantages(
-                advantages, response_mask, cu_seqlens, input_ids_flat.numel()
+                advantages,
+                response_mask,
+                cu_seqlens,
+                input_ids_flat.numel(),
+                resp_sel=resp_sel,
             )
 
         # For the update, reconstruct the sequence-aligned behavior tensor recomputed on the
@@ -1547,7 +1550,12 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
                 from verl.models.transformers.dflash import build_rmpad_block_grid
 
                 packed = build_rmpad_block_grid(
-                    old_logp_padded, response_mask, cu_seqlens, input_ids_flat.numel()
+                    old_logp_padded,
+                    response_mask,
+                    cu_seqlens,
+                    input_ids_flat.numel(),
+                    resp_sel=resp_sel,
+                    response_lens=response_lens,
                 )
                 old_logp_flat = packed[:, :-1].contiguous()
                 anchor_mask_flat = packed[:, -1].contiguous()

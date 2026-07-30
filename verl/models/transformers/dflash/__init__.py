@@ -33,6 +33,7 @@ from .online import (
     build_rmpad_advantages,
     build_rmpad_block_grid,
     build_rmpad_loss_mask,
+    build_rmpad_response_layout,
     dflash_train_forward,
     unpack_response_blocks,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "export_dflash_checkpoint",
     "get_num_speculative_tokens",
     "build_rmpad_loss_mask",
+    "build_rmpad_response_layout",
     "build_rmpad_advantages",
     "build_rmpad_block_grid",
     "unpack_response_blocks",
