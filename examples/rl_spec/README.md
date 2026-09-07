@@ -1,57 +1,76 @@
-## Launch scripts
-- drafter SFT  
-  - `examples/rl_spec/collect_sft_dataset/run_sft_regeneration.sh`: reproduce SFT dataset following DFlash paper.
-  - `examples/rl_spec/*.sh`: SFT MTP/DFlash drafters from scratch
-  - `merge_model.sh`: convert ckpt shards into hf safetensors.
-- geo3k
-  - `examples/rl_spec/geo3k/run_*.sh`: sync trainer, reference: `examples/grpo_trainer/run_qwen3_5_35b_a3b_veomni.sh`
-  - `examples/rl_spec/geo3k/fully_async_run_*.sh`: fully async trainer, reference: `verl/experimental/fully_async_policy/shell/geo3k_qwen3vl_30b_a3b_fsdp2_32_32.sh` 
-- DAPO w/o dynamic sampling  
-  - `examples/rl_spec/dapo/run_*.sh`: sync trainer, reference `examples/ascend_extras/grpo_trainer/run_qwen3_next_80b_fsdp.sh`
+# Accelerating RL Training with Co-Adapted Diffusion Drafter
+## Code
+Please refer to [zxgx/verl](https://github.com/zxgx/verl/tree/rl_spec_release).
 
-## Drafter sequence parallelism (`dflash_sp_mode`)
+## Requirements
 
-Every recipe above takes `dflash_sp_mode` (`DFLASH_SP_MODE` in the DAPO and `examples/sft/dflash`
-scripts), which selects how the draft attention is parallelized inside the Ulysses group. It only
-has an effect when the drafter trains (`dflash_train=True`) under `ulysses_parallel_size > 1`; the
-four modes are numerically equivalent and need no other config, since the drafter already runs on
-FlexAttention. They trade communication against redundant per-rank compute and memory:
+- Docker image: `verlai/verl:vllm023.dev1`
 
-| mode | context | draft queries | pays |
-| --- | --- | --- | --- |
-| `cfp` (default) | all-gathered up front | partitioned over the group | the context gather, and every rank's key projection over the whole sequence |
-| `usp` | stays sharded | all-to-all to head-sharded | 8x the elementwise key work (the GQA ratio) and the largest wire volume |
-| `ring` | rotates hop by hop | held by every rank | `t-1` context hops, and a load skew that follows where the anchors sit |
-| `split_kv` | stays put | all-gathered, then reduce-scattered | `t-1` query hops -- cheap exactly when the queries are few |
+- The trainer is supported by [VeOmni](https://github.com/ByteDance-Seed/VeOmni)
+  ```
+  pip3 install git+https://github.com/ByteDance-Seed/VeOmni.git@f90b3dc6fbb0ce693745223cc7a94064123dbf4d --ignore-requires-python --no-deps
+  pip3 install flash-linear-attention==0.4.1
+  pip3 install transformers==5.3.0
+  ```
 
-**Which to pick is decided by one ratio:** `r = (context tokens per GPU) / (draft queries in the
-micro-batch)`, where the query count is `micro_batch_size * num_anchors * block_size`. Measured on
-8 GPUs with the 9B drafter's geometry, drafter forward+backward in ms and peak GiB:
+- (Optional) To run load-balance strategy DCP with Split-KV, install the planning tool, kahypar by:
+  ```
+  pip3 install kahypar==1.3.7
+  ```
 
-| `r` | ctx/GPU | `Q` | `cfp` | `usp` | `split_kv` |
-| --- | --- | --- | --- | --- | --- |
-| 0.16 | 10k | 65536 | **1443** / 15.2 | 1573 / 17.0 | 2223 / 22.8 |
-| 0.5 | 8k | 16384 | 636 / 8.2 | **584** / 8.1 | 1018 / 7.7 |
-| 1 | 16k | 16384 | 1065 / 13.5 | **988** / 12.5 | 1088 / 9.6 |
-| 2 | 32k | 16384 | 1895 / 24.0 | 1631 / 21.3 | **1324** / 13.3 |
-| 16 | 32k | 2048 | 1929 / 22.4 | 1118 / 19.0 | **758** / 9.3 |
+## Overview
+This repo can serve as a one-stop codebase to SFT a speculative decoding drafter (MTP & DFlash) then apply it for co-training drafter with the verifier during the RL process.
 
-So `split_kv` crosses over between `r = 1` and `r = 2` and then pulls away -- 19% under `usp` at
-`r = 2`, 32% at `r = 16`, and 55% on 32 GPUs at `r = 32` -- while below `r = 1` it is the worst
-choice, because it gathers queries that outnumber the context it holds. It is also the lowest peak
-allocation at every point, which is often the reason to use it. `ring` is worth trying only when
-even that does not fit: it holds one hop's keys rather than a gathered set, and was the only mode
-to fit 64k tokens/GPU on 8-way groups.
+Beyond the functionality support, we investigate accelerating the rollout process during RL training with diffusion drafter, i.e., [DFlash](https://github.com/z-lab/dflash).
+Specifically, we design:
+1. Split-KV, a tailored context parallelism for DFlash drafter training. Given that DFlash trains with constant amount of anchors sampled from each trajectory, Split-KV gathers anchor blocks (Q) while shards context (KV), achieving constant communication volumn regardless of context length.
+2. Entropy boost anchor sampling, which selectively choose anchors based on the logprob computed from the verifier during `compute_logprob` of each RL training step, boosting the alignment between drafter and verifier during rollout.
 
-The two recipe families sit on opposite sides of the crossover, which is why the default stays
-`cfp` everywhere:
+## Evaluation
+### RL
+- datasets
+  - geo3k 
+  - dapo
+- entrypoint scripts
+  - `examples/rl_spec/geo3k` contains all scripts for geo3k dataset
+  - `examples/rl_spec/dapo` contains all scripts for dapo dataset
+#### Entropy-based anchor sampling
 
-- **RL co-train** (`geo3k/`, `dapo/`): a 2k prompt plus an 8k response with 512 anchors makes
-  nearly every response token a draft query, so `r ~ 0.16` at `mbs=8, sp=8`. Keep `cfp`.
-- **Drafter warmup SFT** (`run_qwen3_5_35b_a3b_dflash_warmup_veomni.sh`): 64k-token samples at
-  `mbs=8, sp=4` give 131k tokens/GPU against the same 65536 queries, so `r = 2` -- `split_kv` is
-  ~19% faster there and roughly halves the draft-side peak. Not the default only because it has
-  not yet run a full warmup job end to end.
+- Qwen3.5-35B-A3B, geo3k dataset
 
-`examples/rl_spec/profiling/README.md` has the cost model behind this, and
-`bench_draft_sp.py --modes cfp,usp,ring,split_kv` reproduces the table for another geometry.
+  <img src="assets/geo3k_qwen3_5_35b_a3b_rollout_accept_length.png" alt="Rollout accept length of Qwen3.5-35B-A3B on geo3k" width="520">
+
+- Qwen3.5-9B, dapo dataset
+
+  <img src="assets/dapo_qwen3_5_9b_rollout_accept_length.png" alt="Rollout accept length of Qwen3.5-9B on dapo" width="520">
+
+#### Split-KV scaling benchmarks
+The experiment results are reported from Qwen3.5-9B. As this part only involves the drafter overhead, the results should be applicable to Qwen3.5-35B-A3B.
+- Context parallelism scaling over SP size and draft query length (anchor blocks)
+
+  <img src="assets/dflash_cp_scaling.png" alt="Context parallelism scaling over SP size and draft query length" width="780">
+
+- Imbalance ratio and planning time with different balance strategy
+
+  <img src="assets/dflash_balance_strategies.png" alt="Imbalance ratio and planning time with different balance strategy" width="780">
+
+#### Drafter SFT (prepare Drafter)
+- dataset:
+`examples/rl_spec/collect_sft_dataset` reproduce the SFT dataset mentioned by DFlash paper.
+- entrypoint scripts
+`examples/rl_spec/run_qwen3_5_35b_a3b_dflash_warmup_veomni` enables the DFlash drafter training.
+`examples/rl_spec/run_qwen3_5_35b_a3b_mtp_warmup_veomni.sh` enables the MTP drafter training.
+- decoding performance of the resulting drafters
+
+  | Drafter | Dataset | Throughput (tok/s) | Speedup | Accept length |
+  | --- | --- | --- | --- | --- |
+  | No drafter | gsm8k | 178.31 | 1.00 | 0.00 |
+  | No drafter | humaneval | 177.84 | 1.00 | 0.00 |
+  | MTP, 2 spec tokens | gsm8k | 269.65 | 1.51 | 2.78 |
+  | MTP, 2 spec tokens | humaneval | 276.86 | 1.56 | 2.78 |
+  | DFlash | gsm8k | 410.84 | 2.30 | 6.77 |
+  | DFlash | humaneval | 487.95 | 2.74 | 6.77 |
+  | MTP, e2e tv | gsm8k | 291.37 | 1.63 | 3.24 |
+  | MTP, e2e tv | humaneval | 295.28 | 1.66 | 3.24 |
+  | DFlash, ce | gsm8k | 405.65 | 2.27 | 6.49 |
+  | DFlash, ce | humaneval | 458.00 | 2.58 | 6.49 |
