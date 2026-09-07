@@ -54,23 +54,26 @@ The experiment results are reported from Qwen3.5-9B. As this part only involves 
 
   <img src="assets/dflash_balance_strategies.png" alt="Imbalance ratio and planning time with different balance strategy" width="780">
 
-#### Drafter SFT (prepare Drafter)
+#### Drafter Reproduction SFT 
 - dataset:
 `examples/rl_spec/collect_sft_dataset` reproduce the SFT dataset mentioned by DFlash paper.
 - entrypoint scripts
 `examples/rl_spec/run_qwen3_5_35b_a3b_dflash_warmup_veomni` enables the DFlash drafter training.
 `examples/rl_spec/run_qwen3_5_35b_a3b_mtp_warmup_veomni.sh` enables the MTP drafter training.
 - decoding performance of the resulting drafters
-
   | Drafter | Dataset | Throughput (tok/s) | Speedup | Accept length |
   | --- | --- | --- | --- | --- |
   | No drafter | gsm8k | 178.31 | 1.00 | 0.00 |
   | No drafter | humaneval | 177.84 | 1.00 | 0.00 |
+  | Official weight from huggingface [Qwen3.5](http://huggingface.co/Qwen/Qwen3.5-35B-A3B) and [DFlash](https://huggingface.co/z-lab/Qwen3.5-35B-A3B-DFlash) |
   | MTP, 2 spec tokens | gsm8k | 269.65 | 1.51 | 2.78 |
   | MTP, 2 spec tokens | humaneval | 276.86 | 1.56 | 2.78 |
   | DFlash | gsm8k | 410.84 | 2.30 | 6.77 |
   | DFlash | humaneval | 487.95 | 2.74 | 6.77 |
+  | Reproduction SFT |
   | MTP, e2e tv | gsm8k | 291.37 | 1.63 | 3.24 |
   | MTP, e2e tv | humaneval | 295.28 | 1.66 | 3.24 |
   | DFlash, ce | gsm8k | 405.65 | 2.27 | 6.49 |
   | DFlash, ce | humaneval | 458.00 | 2.58 | 6.49 |
+The verifier model is Qwen3.5-35B-A3B. The testbed is 2xA100-80G, tp=2.  
+Note that the `Accept length` are the overall statistics on the two evaluation datasets, as vllm only reports engine-level spec statistics.
