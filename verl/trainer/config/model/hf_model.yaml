@@ -76,7 +76,7 @@ tiled_mlp:
   # number of shards to split the input. Higher values reduce peak memory but may slightly impact performance.
   num_shards: 4
 
-# MTP
+# MTP (Multi-Token Prediction) speculative head
 mtp:
 
   _target_: verl.workers.config.MtpConfig
@@ -85,8 +85,48 @@ mtp:
   enable_train: False
   enable_rollout: False
 
+  # Megatron-only training knobs (examples/mtp_trainer).
   detach_encoder: False
   mtp_loss_scaling_factor: 0.1
+
+  # Randomly initialize the MTP head (ignore the target checkpoint's mtp.* block)
+  # to SFT a fresh drafter from scratch. Only valid with enable_train=True. When
+  # False the head is warm-started from the target model path's mtp.* weights (a
+  # checkpoint missing that block is a hard error).
+  init_from_scratch: False
+
+  # Draft-supervision objective (unified with DFlash): "ce" (hard-label cross
+  # entropy, default), "kl", "tv" (distill the base next-token distribution) or
+  # "e2e_tv" (end-to-end multi-step TV, only meaningful for multi-layer MTP).
+  loss_type: ce
+  # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
+  kl_direction: forward
+  # Reduction granularity for loss_type=="e2e_tv" (ignored by ce/kl/tv): "block"
+  # (default, mean over draft blocks) or "token" (weight each block by its valid-
+  # step count gamma, i.e. a per-step mean matching the ce/kl/tv reduction).
+  e2e_tv_reduce_granularity: block
+  # Student / teacher softmax temperatures for the kl / tv distillation losses.
+  loss_temperature: 1.0
+  loss_teacher_temperature: 1.0
+  # Loss backend: "chunked" (memory-efficient autograd, default), "torch", "triton".
+  loss_backend: chunked
+  # Vocab-streaming token chunk size for the chunked / triton backends.
+  loss_chunk_size: 1024
+  # Exponential per-step loss decay across MTP layers (null disables).
+  loss_decay_gamma: null
+  # Scaling factor applied to the MTP loss before backward (VeOmni / FSDP path).
+  loss_coef: 1.0
+  # Gradient clip for the MTP parameter group.
+  max_grad_norm: 1.0
+
+  # Learning rate / weight decay for the dedicated MTP parameter group.
+  lr: 6e-4
+  weight_decay: 0.0
+
+  # Drafter-only SFT warm-up: with enable_train=True, freeze every base/target
+  # parameter so only the MTP head is optimized (set True for the SFT warm-up
+  # trainer, leave False for RL co-training where the base policy is updated).
+  freeze_base: False
 
   speculative_algorithm: EAGLE
   speculative_num_steps: 3
@@ -95,6 +135,226 @@ mtp:
 
   method: mtp
   num_speculative_tokens: 1
+
+# DFlash speculative-decoding draft module (optional add-on)
+dflash:
+
+  _target_: verl.workers.config.DFlashConfig
+
+  enable: False
+  enable_train: False
+  enable_rollout: False
+
+  draft_model_path: null
+  draft_config_path: null
+
+  block_size: 16
+  num_anchors: 512
+
+  # Base seed for anchor sampling. null draws a fresh seed from the global RNG every
+  # micro-batch, so which draft positions are supervised differs on every run. Set it
+  # to make the anchor sets replay across runs of the same config; anchors still vary
+  # across samples, micro-batches and steps.
+  anchor_seed: null
+
+  loss_decay_gamma: 7.0
+  loss_coef: 1.0
+  max_grad_norm: 1.0
+
+  lr: 6e-4
+  weight_decay: 0.0
+
+  # The drafter's own LR schedule: "constant" | "linear" | "cosine". Left null the
+  # drafter follows the actor's schedule, scaled by the lr above -- one LambdaLR
+  # drives every param group. Set it when the drafter should anneal differently
+  # from the actor, e.g. onto an lr_min floor: it distills a target that keeps
+  # moving, so a schedule that decays to zero stops it tracking the policy.
+  lr_scheduler_type: null
+  # Floor for the drafter's LR, absolute (not a ratio of the actor's LR).
+  lr_min: 0.0
+  lr_warmup_steps_ratio: 0.0
+
+  # Drafter-only SFT warm-up: freeze the base verifier so only the draft is
+  # trained. The base forward still runs (the draft consumes its detached hidden
+  # states), but its parameters receive no updates. Leave False for RL
+  # co-training where the base also updates.
+  freeze_base: False
+
+  # Draft-supervision objective: "ce" (hard-label cross-entropy, default), "kl",
+  # "tv" (distill the base model's next-token distribution into the draft) or
+  # "e2e_tv" (end-to-end multi-step TV loss, Bebop arXiv:2606.12370 Eq. 13).
+  loss_type: ce
+  # KL direction when loss_type=="kl": "forward" (KL(p_t||p_s)) or "reverse".
+  kl_direction: forward
+  # Reduction granularity for loss_type=="e2e_tv" (ignored by ce/kl/tv): "block"
+  # (default, mean over draft blocks) or "token" (weight each block by its valid-
+  # step count gamma, i.e. a per-step mean matching the ce/kl/tv reduction).
+  e2e_tv_reduce_granularity: block
+  # Student / teacher softmax temperatures for the kl / tv distillation losses.
+  # loss_temperature is the INITIAL student temperature tau; it may be annealed.
+  loss_temperature: 1.0
+  loss_teacher_temperature: 1.0
+  # Student-temperature (tau) schedule for gac / e2e_gac: "constant" (hold
+  # loss_temperature) or "cosine" (anneal loss_temperature -> loss_temperature_min
+  # over total_training_steps). A hard floor keeps tau > 0 so the 1/tau gac gradient
+  # scaling stays finite even when loss_temperature_min is ~0.
+  loss_temperature_scheduler: constant
+  loss_temperature_min: 0.0
+  # Loss backend: "chunked" (memory-efficient autograd, default), "torch", "triton".
+  loss_backend: chunked
+  # Vocab-streaming token chunk size for the chunked / triton backends.
+  loss_chunk_size: 1024
+
+  # V-GRPO (advantage-weighted policy-gradient) drafter loss (loss_type="vgrpo").
+  # Reuses the base RL rollout's group-relative advantage to turn the drafter's
+  # teacher-forced CE into a PPO-clip policy gradient (log pi = -CE, reusing the CE the
+  # loss already computes, so no extra forward / old-log-prob pass is needed).
+  #   vgrpo_agg_mode: normalization granularity (mirrors actor.loss_agg_mode):
+  #     "token-mean" (default) or "seq-mean-token-mean" (equal weight per trajectory).
+  vgrpo_agg_mode: token-mean
+  # PPO ratio clip range (1 - low, 1 + high). Only active once a stale old-log-prob is
+  # provided; rho == 1 in a single forward.
+  vgrpo_clip_low: 0.2
+  vgrpo_clip_high: 0.2
+  # Clamp advantages to >= 0 (avoids training the drafter to mispredict the target's
+  # realized tokens on low-reward trajectories, which would hurt acceptance).
+  vgrpo_positive_advantage_only: false
+
+  # Advantage-shaped drafter supervision. Orthogonal to loss_type: rather than
+  # replacing the objective the way vgrpo does, these reshape how much each rollout
+  # trajectory contributes to whatever per-token loss is configured. Both inert at null.
+  # Allocate anchor blocks as a_t ~ 1 + lambda * relu(A_t) at a fixed total budget, so
+  # above-average trajectories are supervised at more positions. Free in gradient
+  # variance, but capped by each trajectory's valid-position count.
+  adv_anchor_lambda: null
+  # Floor on that per-sample budget, so no trajectory is allocated away entirely.
+  adv_anchor_min: 32
+  # Scale the allocation by the trajectory's supervised length too, a_t ~ L_t * (1 +
+  # lambda * relu(A_t)), so the base per-token anchor rate is uniform rather than the
+  # per-trajectory anchor count -- which is what serving-time (token-weighted)
+  # acceptance actually weights. Needs adv_anchor_lambda set; 0.0 gives the rate
+  # equalization with no advantage tilt. Keep adv_anchor_min low alongside it, since a
+  # floor in anchors re-imposes the bias on short trajectories.
+  adv_anchor_length_proportional: false
+  # Scale the allocation by the group's reward spread too, moving budget between prompts
+  # rather than between a group's own members the way adv_anchor_lambda does: a group with
+  # no spread is one the policy has settled, whose templated responses the drafter already
+  # drafts near ceiling. GRPO standardizes within the group, so the spread is 1 on a
+  # contested prompt and 0 on a settled one and kappa is the extra rate contested prompts
+  # draw. Needs adv_anchor_global_norm, or it cancels.
+  adv_anchor_dispersion_kappa: null
+  # Normalize the budget against an all-reduced mean weight instead of the micro-batch's
+  # own. A micro-batch is exactly one GRPO group here, so the local normalizer makes the
+  # allocation relative to a single prompt: group-constant factors cancel entirely, and
+  # length-proportional equalizes the per-token rate only within a prompt, not across them.
+  adv_anchor_global_norm: false
+  # Directly sample anchors using confidence from the base entropy already computed by
+  # the old-log-prob pass. Each anchor uses the decay-weighted entropy of the future
+  # labels its draft block predicts. The sampling weight is a mixture of uniform and
+  # normalized exp(-entropy): 0 is uniform, 1 is fully confidence-proportional, and null
+  # disables the path.
+  entropy_anchor_alpha: null
+  # Allocate anchors by an EMA of the drafter's CE in each base-entropy quantile bin.
+  # Positions where the base is confident but the drafter is wrong draw more supervision
+  # -- the only place extra anchors convert into acceptance -- without a second draft
+  # forward. The EMA is learned on the trained positions and applied as a feature of
+  # entropy, which the existing log-prob pass already computes. null disables it.
+  entropy_deficit_bins: null
+  # EMA decay for that per-bin CE estimate. Closer to 1 is slower / stabler.
+  entropy_deficit_ema: 0.9
+  # Floor on the per-bin sampling weight so an unobserved (or near-zero) bin is never
+  # silenced entirely.
+  entropy_deficit_floor: 0.05
+  # Inverse-weight the loss by the sampling weight so the estimator stays unbiased for
+  # the uniform (serving-matched) objective. Without it the tilt is a deliberate bias.
+  entropy_deficit_is_correct: true
+  # Allocate anchors from the rollout's own acceptance record: the positions the drafter
+  # drafted from during serving, boosted by how soon that draft was rejected. Every other
+  # allocation knob is a proxy for where the drafter might be weak; this one is measured,
+  # under the self-conditioning the drafter actually faces. Requires the rollout engine to
+  # run examples/rl_spec/patches/vllm-spec-rounds-per-request.patch. null disables it.
+  spec_reject_kappa: null
+  # Decay scale, in accepted tokens: a round that survived `a` tokens is boosted by
+  # kappa * exp(-a / tau). Small values concentrate on rounds that died immediately.
+  spec_reject_tau: 2.0
+  # Weight for positions that were not serving anchors. Below 1 narrows sampling toward
+  # the serving anchor set; at 1 every position stays eligible and only the tilt applies.
+  spec_reject_baseline: 1.0
+  # Inverse-weight the loss by the sampling weight. Off by default, unlike
+  # entropy_deficit_is_correct: there the tilt is a variance-reduction trick on top of a
+  # uniform objective, here the tilt *is* the objective (the serving anchor distribution
+  # is what the drafter is judged on), so correcting back to uniform undoes the point.
+  spec_reject_is_correct: false
+  # Bounded exponential tilt clamp(exp(A_t / beta), floor, 1/floor) on the per-row
+  # weight. Larger beta is gentler. No ceiling, but costs variance (see the logged
+  # dflash/adv/ess_ratio). The weight enters the weighted-mean denominator too, so the
+  # drafter's effective learning rate is unchanged.
+  adv_weight_beta: null
+  adv_weight_floor: 0.5
+  # "full" tilts both signs; "negative-only" demotes below-average trajectories only.
+  # Use "negative-only" alongside adv_anchor_lambda so the two levers act on disjoint
+  # halves of the advantage range instead of double-counting it.
+  adv_weight_mode: full
+
+  # FlexAttention kernel backend for the draft's block-sparse attention: "triton"
+  # (default torch.compile flex kernel) or "flash" (FlashAttention-4 cute-dsl
+  # kernel; needs a recent flash_attn.cute + Hopper/Blackwell GPU).
+  flex_kernel_backend: triton
+
+  # Build the draft's flex BlockMask under torch.compile. The eager build evaluates the
+  # mask over the whole (query, key) grid before reducing it to per-block occupancy, so
+  # it costs 9.3 bytes per query-key pair (10.6 GiB at 8192 draft queries against a 128k
+  # context); compiled it costs ~2 MiB for a bitwise-identical mask. Pay one ~25 s
+  # compile per distinct shape, so leave this off unless the shapes are static -- on a
+  # real dataset they vary per batch and the recompiles cost more than they save.
+  flex_mask_compile: false
+
+  # Build the same BlockMask from interval arithmetic instead: a draft block attends a
+  # contiguous absolute range of the context plus its own draft keys, so a 128x128 tile's
+  # occupancy follows from intersecting intervals with tiles and no grid, compile or shape
+  # guard is needed. 2.6 ms and 18 MiB per build at 8192 draft queries against a 128k
+  # context, against 38.7 ms and 10.9 GiB eager, and flat in the shape rather than growing
+  # with it -- so unlike flex_mask_compile it suits a packed length that varies per batch.
+  # Bitwise identical either way, which is what makes it safe to default on: 26 arms of a
+  # 32-GPU sweep and the equivalence tests in tests/models/test_dflash_sp_patterns.py agree
+  # with the eager build to the last bit. Set false to price the grid it replaces.
+  flex_mask_arith: true
+
+  # Draft attention dropout (null keeps the draft config.json value, typically
+  # 0.0). Applied to the attention output (pre-o_proj), not the probability
+  # matrix -- the flex kernels cannot express prob-matrix dropout -- so it is
+  # identical across all attention backends.
+  attention_dropout: null
+
+  # Drafter parallelism inside the Ulysses group (engine.ulysses_parallel_size > 1).
+  # All four are numerically equivalent; they trade communication against redundant
+  # per-rank compute and memory:
+  #   cfp      -- all-gather the context, partition the draft blocks, no collective in
+  #               the draft fwd/bwd; pays the context K/V projection on every rank.
+  #   usp      -- keep the context sharded, switch the shard dim to attention heads with
+  #               two all-to-alls per layer; moves O(context) per layer.
+  #   ring     -- keep the context sharded and rotate the K/V shards, merging the
+  #               per-hop partial attentions locally; point-to-point, O(context) x sp-1.
+  #   split_kv -- keep the K/V put and move the queries instead, merging partials with a
+  #               log-sum-exp reduction; O(draft tokens) per layer, independent of the
+  #               context length. Needs flex_kernel_backend=triton.
+  sp_mode: cfp
+
+  mask_token_id: null
+  target_layer_ids: null
+
+  method: dflash
+  num_speculative_tokens: null
+
+  # How the drafter picks its tokens during vLLM rollout: "greedy" (argmax; the
+  # rejection sampler treats the draft distribution as one-hot) or
+  # "probabilistic" (sample from the draft distribution and use the full draft
+  # logits in the ratio test). "probabilistic" costs an extra logits pass plus a
+  # [batch, num_speculative_tokens, vocab] fp32 buffer, and only takes effect for
+  # non-greedy requests.
+  draft_sample_method: greedy
+
+  drafter_weight_prefix: dflash_drafter.
 
 # LoRA (Low-Rank Adaptation) configuration for parameter-efficient fine-tuning
 lora:

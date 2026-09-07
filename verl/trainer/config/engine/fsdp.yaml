@@ -44,6 +44,12 @@ full_determinism: false
 # ulysses sequence parallel size
 ulysses_sequence_parallel_size: 1
 
+# Sequence-length bucketing for the rmpad / Ulysses path: pad the packed length up to a
+# multiple of lcm(ulysses_sequence_parallel_size, seqlen_bucket_size) so autotuned /
+# shape-specialized kernels don't recompile every micro-batch under dynamic batching.
+# <= 1 disables bucketing (pad to ulysses_sequence_parallel_size only).
+seqlen_bucket_size: 1
+
 # Whether to use entropy_from_logits_with_chunking in fsdp.
 entropy_from_logits_with_chunking: false
 

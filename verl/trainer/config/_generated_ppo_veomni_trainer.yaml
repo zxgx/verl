@@ -22,6 +22,10 @@ actor_rollout_ref:
       clip_grad: 1.0
       lr_scheduler_type: cosine
       override_optimizer_config: {}
+      grad_spike_skip_factor: null
+      grad_spike_skip_window: 128
+      grad_spike_skip_min_history: 16
+      grad_spike_skip_max_consecutive: 8
     veomni:
       _target_: verl.workers.config.VeOmniEngineConfig
       param_offload: false
@@ -29,6 +33,7 @@ actor_rollout_ref:
       fsdp_size: -1
       ulysses_parallel_size: 1
       expert_parallel_size: 1
+      seqlen_bucket_size: 1
       mixed_precision: true
       seed: 42
       full_determinism: false
@@ -198,6 +203,7 @@ actor_rollout_ref:
       fsdp_size: ${oc.select:actor_rollout_ref.actor.veomni.fsdp_size,-1}
       ulysses_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.ulysses_parallel_size,1}
       expert_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.expert_parallel_size,1}
+      seqlen_bucket_size: 1
       mixed_precision: true
       seed: ${oc.select:actor_rollout_ref.actor.veomni.seed,42}
       full_determinism: false
@@ -233,6 +239,7 @@ actor_rollout_ref:
     temperature: 1.0
     top_k: -1
     top_p: 1
+    seed: null
     prompt_length: ${oc.select:data.max_prompt_length,512}
     response_length: ${oc.select:data.max_response_length,512}
     dtype: bfloat16
@@ -352,6 +359,7 @@ actor_rollout_ref:
     quantization: null
     quantization_config_file: null
     mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
+    dflash: ${oc.select:actor_rollout_ref.model.dflash, null}
     qat: ${oc.select:actor_rollout_ref.actor.fsdp_config.qat,${oc.select:actor_rollout_ref.actor.megatron.qat,null}}
     disaggregation:
       enabled: false
@@ -393,12 +401,86 @@ actor_rollout_ref:
       enable_rollout: false
       detach_encoder: false
       mtp_loss_scaling_factor: 0.1
+      init_from_scratch: false
+      loss_type: ce
+      kl_direction: forward
+      e2e_tv_reduce_granularity: block
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      loss_decay_gamma: null
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      freeze_base: false
       speculative_algorithm: EAGLE
       speculative_num_steps: 3
       speculative_eagle_topk: 1
       speculative_num_draft_tokens: 4
       method: mtp
       num_speculative_tokens: 1
+    dflash:
+      _target_: verl.workers.config.DFlashConfig
+      enable: false
+      enable_train: false
+      enable_rollout: false
+      draft_model_path: null
+      draft_config_path: null
+      block_size: 16
+      num_anchors: 512
+      anchor_seed: null
+      loss_decay_gamma: 7.0
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      lr_scheduler_type: null
+      lr_min: 0.0
+      lr_warmup_steps_ratio: 0.0
+      freeze_base: false
+      loss_type: ce
+      kl_direction: forward
+      e2e_tv_reduce_granularity: block
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_temperature_scheduler: constant
+      loss_temperature_min: 0.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      vgrpo_agg_mode: token-mean
+      vgrpo_clip_low: 0.2
+      vgrpo_clip_high: 0.2
+      vgrpo_positive_advantage_only: false
+      adv_anchor_lambda: null
+      adv_anchor_min: 32
+      adv_anchor_length_proportional: false
+      adv_anchor_dispersion_kappa: null
+      adv_anchor_global_norm: false
+      entropy_anchor_alpha: null
+      entropy_deficit_bins: null
+      entropy_deficit_ema: 0.9
+      entropy_deficit_floor: 0.05
+      entropy_deficit_is_correct: true
+      spec_reject_kappa: null
+      spec_reject_tau: 2.0
+      spec_reject_baseline: 1.0
+      spec_reject_is_correct: false
+      adv_weight_beta: null
+      adv_weight_floor: 0.5
+      adv_weight_mode: full
+      flex_kernel_backend: triton
+      flex_mask_compile: false
+      flex_mask_arith: true
+      attention_dropout: null
+      sp_mode: cfp
+      mask_token_id: null
+      target_layer_ids: null
+      method: dflash
+      num_speculative_tokens: null
+      draft_sample_method: greedy
+      drafter_weight_prefix: dflash_drafter.
     lora:
       type: lora
       merge: false
@@ -478,6 +560,10 @@ critic:
     clip_grad: 1.0
     lr_scheduler_type: cosine
     override_optimizer_config: {}
+    grad_spike_skip_factor: null
+    grad_spike_skip_window: 128
+    grad_spike_skip_min_history: 16
+    grad_spike_skip_max_consecutive: 8
   veomni:
     _target_: verl.workers.config.VeOmniEngineConfig
     param_offload: false
@@ -485,6 +571,7 @@ critic:
     fsdp_size: -1
     ulysses_parallel_size: 1
     expert_parallel_size: 1
+    seqlen_bucket_size: 1
     mixed_precision: true
     seed: 42
     full_determinism: false
@@ -596,12 +683,86 @@ critic:
       enable_rollout: false
       detach_encoder: false
       mtp_loss_scaling_factor: 0.1
+      init_from_scratch: false
+      loss_type: ce
+      kl_direction: forward
+      e2e_tv_reduce_granularity: block
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      loss_decay_gamma: null
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      freeze_base: false
       speculative_algorithm: EAGLE
       speculative_num_steps: 3
       speculative_eagle_topk: 1
       speculative_num_draft_tokens: 4
       method: mtp
       num_speculative_tokens: 1
+    dflash:
+      _target_: verl.workers.config.DFlashConfig
+      enable: false
+      enable_train: false
+      enable_rollout: false
+      draft_model_path: null
+      draft_config_path: null
+      block_size: 16
+      num_anchors: 512
+      anchor_seed: null
+      loss_decay_gamma: 7.0
+      loss_coef: 1.0
+      max_grad_norm: 1.0
+      lr: 0.0006
+      weight_decay: 0.0
+      lr_scheduler_type: null
+      lr_min: 0.0
+      lr_warmup_steps_ratio: 0.0
+      freeze_base: false
+      loss_type: ce
+      kl_direction: forward
+      e2e_tv_reduce_granularity: block
+      loss_temperature: 1.0
+      loss_teacher_temperature: 1.0
+      loss_temperature_scheduler: constant
+      loss_temperature_min: 0.0
+      loss_backend: chunked
+      loss_chunk_size: 1024
+      vgrpo_agg_mode: token-mean
+      vgrpo_clip_low: 0.2
+      vgrpo_clip_high: 0.2
+      vgrpo_positive_advantage_only: false
+      adv_anchor_lambda: null
+      adv_anchor_min: 32
+      adv_anchor_length_proportional: false
+      adv_anchor_dispersion_kappa: null
+      adv_anchor_global_norm: false
+      entropy_anchor_alpha: null
+      entropy_deficit_bins: null
+      entropy_deficit_ema: 0.9
+      entropy_deficit_floor: 0.05
+      entropy_deficit_is_correct: true
+      spec_reject_kappa: null
+      spec_reject_tau: 2.0
+      spec_reject_baseline: 1.0
+      spec_reject_is_correct: false
+      adv_weight_beta: null
+      adv_weight_floor: 0.5
+      adv_weight_mode: full
+      flex_kernel_backend: triton
+      flex_mask_compile: false
+      flex_mask_arith: true
+      attention_dropout: null
+      sp_mode: cfp
+      mask_token_id: null
+      target_layer_ids: null
+      method: dflash
+      num_speculative_tokens: null
+      draft_sample_method: greedy
+      drafter_weight_prefix: dflash_drafter.
     lora:
       type: lora
       merge: false
@@ -821,6 +982,7 @@ trainer:
   - console
   - wandb
   log_val_generations: 0
+  log_rollout_generations: 0
   rollout_data_dir: null
   validation_data_dir: null
   nnodes: 1

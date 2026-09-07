@@ -80,6 +80,9 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 if output.routed_experts is not None
                 else None
             ),
+            spec_accept_codes=(
+                output.spec_accept_codes[: self.response_length] if output.spec_accept_codes is not None else None
+            ),
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
             num_turns=2,

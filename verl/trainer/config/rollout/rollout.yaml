@@ -22,6 +22,15 @@ top_k: -1
 # Top-p sampling parameter. Default 1.0.
 top_p: 1
 
+# Base seed for reproducible generation (vllm only). null leaves sampling unseeded,
+# so re-running the same config draws different responses. When set, each request is
+# given its own seed derived from (global step, prompt, rollout index), so the n
+# responses of a prompt stay independent while two runs of the same config replay the
+# same draws. Note that a seed alone does not make generation bit-exact: batched
+# inference kernels are not batch-invariant, so concurrent batch composition still
+# perturbs the logits.
+seed: null
+
 # typically the same as data max prompt length
 # same as data.max_prompt_length if it exists
 prompt_length: ${oc.select:data.max_prompt_length,512}
@@ -451,6 +460,9 @@ quantization_config_file: null
 
 # MTP configuration, reuse model configuration
 mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
+
+# DFlash configuration, reuse model configuration
+dflash: ${oc.select:actor_rollout_ref.model.dflash, null}
 
 # QAT configuration (inherited from actor's engine config)
 qat: ${oc.select:actor_rollout_ref.actor.fsdp_config.qat,${oc.select:actor_rollout_ref.actor.megatron.qat,null}}

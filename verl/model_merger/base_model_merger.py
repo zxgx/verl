@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import argparse
+import inspect
 import os
 import warnings
 from abc import ABC, abstractmethod
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
+import transformers
 from accelerate import init_empty_weights
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForTokenClassification, GenerationConfig
 
@@ -27,6 +29,19 @@ from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.transformers_compat import drop_tied_target_keys, get_auto_model_for_vision2seq
 
 AutoModelForVision2Seq = get_auto_model_for_vision2seq()
+
+# Runtime submodule prefixes that patched speculative-drafter models add to the
+# base state dict (see verl/models/transformers/{mtp,dflash}/monkey_patch.py).
+# When merging such a checkpoint we reconcile them with the *input* layout:
+#   - the native Qwen3.5 MTP head is re-keyed ``mtp_module.* -> mtp.*`` and kept
+#     in the base safetensors (the head is embedded in the base checkpoint, as in
+#     the pretrained Qwen3.5 model);
+#   - the standalone DFlash draft is dropped from the base model -- the trainer
+#     already exported it as a self-contained HF model under ``<ckpt>/dflash``
+#     (matching the input ``*-DFlash`` directory), which the merger surfaces.
+_MTP_RUNTIME_PREFIX = "mtp_module."
+_MTP_NATIVE_PREFIX = "mtp."
+_DFLASH_RUNTIME_PREFIX = "dflash_draft."
 
 
 def parse_args():
@@ -66,6 +81,16 @@ def parse_args():
     merge_parser.add_argument(
         "--private", action="store_true", help="Whether to upload the model to a private Hugging Face repository"
     )
+    merge_parser.add_argument(
+        "--save-original-format",
+        dest="save_original_format",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write the checkpoint in the legacy layout that transformers reverts to on save (for MoE models, "
+        "per-expert 'experts.{i}.gate_proj.weight' tensors). Pass --no-save-original-format to keep the runtime "
+        "layout instead (fused 'experts.gate_up_proj'), which is what the pretrained Qwen3.5 checkpoints ship and "
+        "what VeOmni requires for architectures with no per-expert fusing converter (e.g. qwen3_5_moe).",
+    )
 
     test_parser = subparsers.add_parser(
         "test", parents=[base_op_parser], help="Test merged model against a reference Hugging Face model"
@@ -98,6 +123,9 @@ class ModelMergerConfig:
         hf_model_config_path (Optional[str]): Path to HuggingFace model configuration files. Defaults to None.
         hf_upload (bool): Whether to upload to HuggingFace (computed automatically). Not for initialization.
         use_cpu_initialization (bool): Whether to use CPU initialization for large models. Defaults to False.
+        save_original_format (bool): Forwarded to ``PreTrainedModel.save_pretrained``. When True (the transformers
+            default) the saved weights are reverted to the legacy layout, which unfuses MoE experts into per-expert
+            tensors. Set False to persist the runtime layout with fused experts. Defaults to True.
     """
 
     operation: str  # 'merge' or 'test'
@@ -113,6 +141,7 @@ class ModelMergerConfig:
     hf_model_config_path: Optional[str] = None
     hf_upload: bool = field(init=False)
     use_cpu_initialization: bool = False
+    save_original_format: bool = True
 
     def __post_init__(self):
         self.hf_upload = self.operation == "merge" and bool(self.hf_upload_path)
@@ -156,6 +185,7 @@ def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
             hf_upload_path=args.hf_upload_path,
             private=args.private,
             test_hf_dir=None,
+            save_original_format=args.save_original_format,
         )
         os.makedirs(config.target_dir, exist_ok=True)
     elif args.operation == "test":
@@ -387,7 +417,127 @@ class BaseModelMerger(ABC):
 
         return lora_path
 
+    def _reconcile_drafter_state_dict(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Reconcile speculative-drafter weights with the input checkpoint layout.
+
+        VeOmni/FSDP checkpoints that co-train a drafter store its parameters under
+        the runtime submodule prefix (``mtp_module.*`` / ``dflash_draft.*``). This
+        re-keys the native MTP head to ``mtp.*`` (so the merged model embeds it
+        exactly like the pretrained Qwen3.5 checkpoint) and drops the standalone
+        DFlash draft from the base model (it is exported separately, mirroring the
+        input ``*-DFlash`` directory). No-op for ordinary (non-drafter) checkpoints.
+        """
+        has_mtp = any(k.startswith(_MTP_RUNTIME_PREFIX) for k in state_dict)
+        has_dflash = any(k.startswith(_DFLASH_RUNTIME_PREFIX) for k in state_dict)
+        if not (has_mtp or has_dflash):
+            return state_dict
+
+        from types import SimpleNamespace
+
+        from verl.utils.checkpoint.fsdp_checkpoint_manager import remap_aux_module_state_dict_for_hf
+
+        if has_mtp:
+            # A MoE MTP head stores its experts fused (``...experts.{gate_up,down}_proj``)
+            # but the input/HF layout is per-expert. Unfuse them here so the rename
+            # below keeps them (the remap drops fused-expert keys, expecting the
+            # complete per-expert form to be supplied -- which is what we do). The
+            # base model's own experts stay fused and are unfused by save_pretrained's
+            # @use_experts hook.
+            self._unfuse_drafter_moe_experts(state_dict)
+            n = sum(1 for k in state_dict if k.startswith(_MTP_RUNTIME_PREFIX))
+            print(
+                f"[model_merger] MTP head detected: re-keying {n} '{_MTP_RUNTIME_PREFIX}*' tensors to "
+                f"'{_MTP_NATIVE_PREFIX}*' and embedding them in the base model (input checkpoint layout)."
+            )
+        if has_dflash:
+            self._surface_dflash_drafter_dir()
+
+        shim = SimpleNamespace(
+            _aux_module_prefixes=(_MTP_RUNTIME_PREFIX, _DFLASH_RUNTIME_PREFIX),
+            _hf_aux_rename_prefixes={_MTP_RUNTIME_PREFIX: _MTP_NATIVE_PREFIX},
+        )
+        return remap_aux_module_state_dict_for_hf(state_dict, shim)
+
+    @staticmethod
+    def _unfuse_drafter_moe_experts(state_dict: dict[str, torch.Tensor]) -> None:
+        """In-place: split fused MTP-head experts into the per-expert HF layout.
+
+        Mirrors ``verl.models.transformers.mtp.monkey_patch._unfuse_mtp_experts``
+        (and the inverse of ``builder._fuse_moe_expert_state_dict``):
+
+        * ``...experts.gate_up_proj`` ``(E, 2I, H)`` -> per-expert ``gate_proj`` /
+          ``up_proj`` ``(I, H)``;
+        * ``...experts.down_proj`` ``(E, H, I)`` -> per-expert ``down_proj`` ``(H, I)``.
+
+        Only the runtime drafter prefix (``mtp_module.*``) is touched; the fused
+        keys are removed and replaced by ``...experts.{e}.{proj}_proj.weight``.
+        """
+        fused_keys = [
+            k
+            for k in list(state_dict.keys())
+            if k.startswith(_MTP_RUNTIME_PREFIX)
+            and k.rsplit(".", 1)[-1] in ("gate_up_proj", "down_proj")
+            and k.endswith("experts." + k.rsplit(".", 1)[-1])
+        ]
+        for key in fused_keys:
+            fused = state_dict.pop(key)
+            prefix, leaf = key.rsplit(".", 1)
+            num_experts = fused.shape[0]
+            if leaf == "gate_up_proj":
+                half = fused.shape[1] // 2
+                for e in range(num_experts):
+                    state_dict[f"{prefix}.{e}.gate_proj.weight"] = fused[e, :half, :].contiguous()
+                    state_dict[f"{prefix}.{e}.up_proj.weight"] = fused[e, half:, :].contiguous()
+            elif leaf == "down_proj":
+                for e in range(num_experts):
+                    state_dict[f"{prefix}.{e}.down_proj.weight"] = fused[e].contiguous()
+
+    def _surface_dflash_drafter_dir(self):
+        """Copy the trainer-exported standalone DFlash drafter next to the merged model.
+
+        The VeOmni engine writes a self-contained, HF/vLLM-loadable DFlash drafter
+        to ``<local_dir>/dflash`` at save time (already in the input ``*-DFlash``
+        layout). We copy it into ``<target_dir>/dflash`` so the merged output is
+        self-contained; if it is absent we warn rather than fail.
+        """
+        import shutil
+
+        if not self.config.local_dir:
+            return
+        src = os.path.join(self.config.local_dir, "dflash")
+        if not os.path.isdir(src):
+            warnings.warn(
+                f"DFlash draft weights found in the checkpoint but no standalone drafter directory was "
+                f"exported at {src!r}; the merged base model is clean (DFlash weights dropped), but the "
+                "drafter could not be surfaced. Re-run training with mtp/dflash checkpoint saving to "
+                "produce it, or load the drafter from the original checkpoint's 'dflash/' directory.",
+                stacklevel=2,
+            )
+            return
+        dst = os.path.join(self.config.target_dir, "dflash")
+        print(f"[model_merger] Copying standalone DFlash drafter {src} -> {dst} (input *-DFlash layout).")
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+
+    def _save_format_kwargs(self, model) -> dict:
+        """``save_pretrained`` kwargs selecting the on-disk weight layout.
+
+        ``save_original_format`` only exists in transformers>=5, and leaving it at its default there means MoE
+        experts are unfused into per-expert tensors on the way out. Loaders that name-match the runtime (fused)
+        parameters then silently drop every expert, so refuse to run rather than emit the layout the caller
+        explicitly asked us not to produce.
+        """
+        if self.config.save_original_format:
+            return {}
+        if "save_original_format" not in inspect.signature(model.save_pretrained).parameters:
+            raise RuntimeError(
+                "--no-save-original-format requires a transformers version whose save_pretrained accepts "
+                f"`save_original_format` (>=5.0); found {transformers.__version__}."
+            )
+        return {"save_original_format": False}
+
     def save_hf_model_and_tokenizer(self, state_dict: dict[str, torch.Tensor]):
+        state_dict = self._reconcile_drafter_state_dict(state_dict)
+
         auto_model_class = self.get_transformers_auto_model_class()
         with init_empty_weights():
             model = auto_model_class.from_config(
@@ -403,7 +553,7 @@ class BaseModelMerger(ABC):
         drop_tied_target_keys(state_dict, model, self.model_config)
 
         print(f"Saving model to {self.config.target_dir}")
-        model.save_pretrained(self.config.target_dir, state_dict=state_dict)
+        model.save_pretrained(self.config.target_dir, state_dict=state_dict, **self._save_format_kwargs(model))
         del state_dict
         del model
 

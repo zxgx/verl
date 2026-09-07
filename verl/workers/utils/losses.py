@@ -31,6 +31,9 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     batch_num_tokens = data["batch_num_tokens"]
 
     log_prob = model_output["log_probs"]
+    # Present only when the batch carried ``calculate_entropy=True``. The SFT
+    # objective never consumes it; it is logged as ``train/entropy``.
+    entropy = model_output.get("entropy", None)
 
     if pad_mode == DatasetPadMode.NO_PADDING:
         # log_prob and loss mask are nested tensors of shape [bsz, j1]
@@ -47,11 +50,24 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         # For FSDP backend, the loss is directly used for backward; while for Megatron backend,
         # the loss should be scaled by `num_microbatches` for pp schedule.
         loss = -masked_sum(log_prob_flatten, loss_mask_flatten) / batch_num_tokens * dp_size
+        entropy_flatten = entropy.values() if entropy is not None else None
+        entropy_mask = loss_mask_flatten
     else:
         response_mask = data["response_mask"].to(bool)
         loss = -masked_sum(log_prob, response_mask) / batch_num_tokens * dp_size
+        entropy_flatten = entropy
+        entropy_mask = response_mask
 
-    return loss, {}
+    metrics = {}
+    if entropy_flatten is not None:
+        # Normalized exactly like the loss above, so each micro-batch contributes a
+        # partial that SUMs over gradient accumulation and means over DP into the
+        # token-mean entropy of the global batch -- directly comparable to the loss,
+        # which is the token-mean cross entropy over the same supervised positions.
+        entropy_mean = masked_sum(entropy_flatten.detach(), entropy_mask) / batch_num_tokens * dp_size
+        metrics["entropy"] = Metric(value=entropy_mean, aggregation=AggregationType.SUM)
+
+    return loss, metrics
 
 
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):

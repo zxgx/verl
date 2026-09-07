@@ -1,0 +1,96 @@
+Subject: [PATCH] Fix probabilistic draft sampling for parallel drafting (DFlash)
+
+Backport of vLLM upstream PR #45956 (commit 4c5bc41ba61640a9946e457afcfddfb5e99a1fb8,
+merged 2026-06-24), which first shipped in vLLM v0.25.0.
+
+Needed on any vLLM older than v0.25.0 -- notably v0.24.0 (the release branch was cut
+before the fix merged and it was never cherry-picked) and therefore the
+verlai/verl:vllm024.dev* images, as well as verlai/verl:vllm023.dev1.
+
+Without it, running DFlash speculative decoding with
+`actor_rollout_ref.model.dflash.draft_sample_method=probabilistic`
+kills EngineCore on the first decode step that drafts for more than one request:
+
+    RuntimeError: The size of tensor a (90) must match the size of tensor b (6)
+                  at non-singleton dimension 0
+
+DFlash uses parallel drafting, so all `num_speculative_tokens` positions are sampled
+in a single call and `logits` has `batch_size * num_speculative_tokens` rows, while
+`sampling_metadata.temperature` holds one entry per request. The fix expands the
+per-request temperature to per-draft-position before probabilistic sampling. Rows are
+request-major (K consecutive slots per request), so `repeat_interleave` matches the
+layout. Rewriting `temperature` on the metadata (rather than patching the division)
+also fixes the `is_greedy` broadcast further down in
+`compute_probs_and_sample_next_token`.
+
+Upstream: https://github.com/vllm-project/vllm/pull/45956
+
+Only the rollout side needs this, but it must be applied in every container that
+launches a vLLM engine. The touched file is pure Python, so no rebuild or recompilation
+is required; re-run it after any `pip install`/reinstall of vLLM.
+
+Idempotent apply (safe to run unconditionally at container startup):
+
+    PATCH=examples/rl_spec/patches/vllm-45956-probabilistic-parallel-drafting.patch
+    VLLM_PARENT=$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
+    TARGET="$VLLM_PARENT/vllm/v1/spec_decode/llm_base_proposer.py"
+
+    # The vLLM install is usually root-owned while jobs run as an unprivileged user,
+    # so patching needs sudo unless we are already root. Without it, patch fails with
+    # "Can't create temporary file ...: Permission denied".
+    SUDO=""
+    if [ "$(id -u)" -ne 0 ]; then
+        SUDO="sudo"
+    fi
+
+    if grep -q 'repeat_interleave' "$TARGET"; then
+        echo "vLLM already has the fix (v0.25.0+ or already patched); skipping"
+    else
+        $SUDO patch -p1 --fuzz=0 -d "$VLLM_PARENT" < "$PATCH"
+    fi
+
+Guard on grep rather than letting `patch` re-run: a second apply is correctly refused,
+but it exits non-zero and drops a .rej file next to the source.
+
+To revert: `$SUDO patch -R -p1 -d "$VLLM_PARENT" < "$PATCH"`.
+
+Verified to apply with zero fuzz against both vLLM 0.24.0 (verlai/verl:vllm024.dev2)
+and 0.23.1.dev0+g0fc695fc6 (verlai/verl:vllm023.dev1). The line offset differs between
+the two; `patch` resolves it automatically.
+
+---
+ vllm/v1/spec_decode/llm_base_proposer.py | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/vllm/v1/spec_decode/llm_base_proposer.py b/vllm/v1/spec_decode/llm_base_proposer.py
+--- a/vllm/v1/spec_decode/llm_base_proposer.py
++++ b/vllm/v1/spec_decode/llm_base_proposer.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import dataclasses
+ from importlib.util import find_spec
+ from typing import Any, cast
+ 
+@@ -415,6 +416,21 @@ def _sample_from_logits(
+             return logits.argmax(dim=-1), None
+         if sampling_metadata.all_greedy:
+             return logits.argmax(dim=-1), None
++
++        # Parallel drafting (e.g. DFlash) samples num_speculative_tokens rows
++        # per request in a single pass, so logits has batch_size * K rows while
++        # the sampling metadata is per-request. The rows are request-major
++        # (K consecutive slots per request), so repeat_interleave the
++        # per-request temperature to match before probabilistic sampling.
++        temperature = sampling_metadata.temperature
++        if temperature is not None and temperature.shape[0] != logits.shape[0]:
++            assert logits.shape[0] % temperature.shape[0] == 0
++            factor = logits.shape[0] // temperature.shape[0]
++            sampling_metadata = dataclasses.replace(
++                sampling_metadata,
++                temperature=temperature.repeat_interleave(factor, dim=0),
++            )
++
+         return compute_probs_and_sample_next_token(
+             logits, sampling_metadata, self.use_fp64_gumbel
+         )

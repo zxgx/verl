@@ -14,6 +14,12 @@ ulysses_parallel_size: 1
 
 expert_parallel_size: 1
 
+# Sequence-length bucketing for the rmpad / Ulysses path: pad the packed length up to a
+# multiple of lcm(ulysses_parallel_size, seqlen_bucket_size) so shape-specialized /
+# autotuned kernels (e.g. FLA causal_conv1d) don't recompile every micro-batch under
+# dynamic batching. <= 1 disables bucketing (pad to ulysses_parallel_size only).
+seqlen_bucket_size: 1
+
 mixed_precision: true
 
 # Random seed for reproducibility.

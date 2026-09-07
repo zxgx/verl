@@ -99,8 +99,14 @@ class VeOmniRouterReplay:
 
     # ------------------------------------------------------------ lifecycle
 
-    def __init__(self, sp_group: dist.ProcessGroup | None = None) -> None:
+    def __init__(self, sp_group: dist.ProcessGroup | None = None, pad_to_multiple: int = 1) -> None:
         self._sp_group = sp_group
+        # Seqlen-bucket multiple the forward path pads the packed sequence to
+        # (``lcm(sp_size, pad_to_multiple)`` via ``ulysses_pad``). REPLAY must
+        # slice targets/mask with the SAME multiple, otherwise the per-rank
+        # token count diverges from the native router's ``top_indices`` when
+        # the packed length is not already a multiple of the bucket size.
+        self._pad_to_multiple = pad_to_multiple
         self._action: RouterReplayAction = RouterReplayAction.DISABLED
         # id(router_module) -> position. Populated lazily on first sight
         # of each router; stable across the lifetime of the controller
@@ -482,7 +488,9 @@ class VeOmniRouterReplay:
             raise ValueError(f"routed_experts must be [mb_nnz, L, topk], got {batch_routed_experts.shape}")
         idx = batch_routed_experts.to(torch.int64)
         if self._sp_group is not None and dist.get_world_size(self._sp_group) > 1:
-            idx = slice_input_tensor(idx, dim=0, padding=True, group=self._sp_group)
+            idx = slice_input_tensor(
+                idx, dim=0, padding=True, group=self._sp_group, pad_to_multiple=self._pad_to_multiple
+            )
         return list(idx.unbind(dim=1))
 
     def slice_microbatch_replay_mask(self, batch_mask: torch.Tensor) -> torch.Tensor:
@@ -508,7 +516,9 @@ class VeOmniRouterReplay:
             raise ValueError(f"replay_mask must be 1-D [mb_nnz], got {batch_mask.shape}")
         m = batch_mask.to(torch.int64)
         if self._sp_group is not None and dist.get_world_size(self._sp_group) > 1:
-            m = slice_input_tensor(m, dim=0, padding=True, group=self._sp_group)
+            m = slice_input_tensor(
+                m, dim=0, padding=True, group=self._sp_group, pad_to_multiple=self._pad_to_multiple
+            )
         return m.bool()
 
     # --------------------------------------------------------- debug helpers

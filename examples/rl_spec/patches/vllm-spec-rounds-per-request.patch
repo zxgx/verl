@@ -1,0 +1,212 @@
+Subject: [PATCH] Expose per-request speculative-decoding rounds on CompletionOutput
+
+Records, for every request, the (num_draft_tokens, num_accepted_tokens) pair of each
+speculative-decoding round and surfaces the list as `CompletionOutput.spec_rounds`.
+
+Motivation: drafter co-training needs to know *where in the response the drafter was
+rejected at serving time*, so training can be steered toward the positions that
+actually cost acceptance length. vLLM already computes the accepted count for every
+round, but throws the request identity away immediately: `Scheduler.update_from_output`
+folds each round into an engine-wide `SpecDecodingStats` via `observe_draft(num_draft,
+num_accepted)`, which keeps only summed counters plus a global survival histogram
+(`num_accepted_tokens_per_pos`). Nothing per request reaches the API layer -- neither
+`RequestOutput` nor `CompletionOutput` has a speculative-decoding field -- so a caller
+can at best read engine-wide totals off the stat logger.
+
+verl already looks for `RequestOutput.metrics.request_spec_decode_stats` and falls back
+to engine-wide counters when it is absent (which it is on every upstream build), so
+today `rollout/spec_accept_length` is a single number per training step with no way to
+attribute it to a sample, let alone to a position.
+
+What the rounds give you: they tile the output tokens in order. A round that accepted
+`a` of `d` drafted tokens emits `a` accepted tokens followed by exactly one token from
+the target model -- a correction when `a < d`, the bonus token when `a == d`. So the
+round starts are the cumulative sums of `a + 1`, and a round with `a < d` marks a
+rejection at output offset `start + a`. That is enough to reconstruct a per-token
+accept/reject labelling of the response without any extra bookkeeping.
+
+Steps that ran no speculation (the prefill step, or a decode scheduled without a draft)
+are recorded too, as `d == 0`. Skipping them would be smaller but would leave the
+consumer guessing which stretch of the response the speculative rounds cover, and
+preemption means that stretch is not always a suffix. Recording them makes the round
+lengths sum to exactly `len(token_ids)`, which the consumer can assert.
+
+Design notes:
+
+- The scheduler carries only the two ints per round, not a per-token array. Building
+  an array per request per step would allocate in the scheduler's hot loop; expanding
+  the rounds once per request, after generation, is equivalent and far cheaper.
+- `spec_round` is appended as the last field of `EngineCoreOutput` because the struct
+  is `array_like=True`, which makes field order part of the wire format.
+- The accepted count is read off the token list *after*
+  `_update_request_with_output`, so a stop condition that trims a round's tail cannot
+  leave the rounds describing more tokens than the response actually contains.
+- `RequestState.spec_rounds` accumulates across engine-core outputs and is surfaced
+  only when the request finishes, mirroring how `routed_experts` is handled.
+- Requests that never run speculative decoding get `None`, so non-spec workloads are
+  unaffected and pay nothing.
+
+Applies to vLLM v1 builds whose scheduler folds rounds into `SpecDecodingStats`;
+verified against 0.23.1.dev0+g0fc695fc6 (verlai/verl:vllm023.dev1). The touched files
+are pure Python, so no rebuild is required; re-run after any reinstall of vLLM.
+
+Idempotent apply (safe to run unconditionally at container startup):
+
+    PATCH=examples/rl_spec/patches/vllm-spec-rounds-per-request.patch
+    VLLM_PARENT=$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
+
+    # The vLLM install is usually root-owned while jobs run as an unprivileged user,
+    # so patching needs sudo unless we are already root.
+    SUDO=""
+    if [ "$(id -u)" -ne 0 ]; then
+        SUDO="sudo"
+    fi
+
+    if grep -q 'spec_rounds' "$VLLM_PARENT/vllm/outputs.py"; then
+        echo "vLLM already patched; skipping"
+    else
+        $SUDO patch -p1 --fuzz=0 -d "$VLLM_PARENT" < "$PATCH"
+    fi
+
+Guard on grep rather than letting `patch` re-run: a second apply is correctly refused,
+but it exits non-zero and drops .rej files next to the sources.
+
+To revert: `$SUDO patch -R -p1 -d "$VLLM_PARENT" < "$PATCH"`.
+
+---
+ vllm/outputs.py                    | 10 ++++++++++
+ vllm/v1/core/sched/scheduler.py    | 15 +++++++++++++++
+ vllm/v1/engine/__init__.py         |  9 +++++++++
+ vllm/v1/engine/output_processor.py | 12 ++++++++++++
+ 4 files changed, 46 insertions(+)
+
+diff --git a/vllm/outputs.py b/vllm/outputs.py
+--- a/vllm/outputs.py
++++ b/vllm/outputs.py
+@@ -35,6 +35,15 @@
+             to stop, None if the completion finished for some other reason
+             including encountering the EOS token.
+         lora_request: The LoRA request that was used to generate the output.
++        spec_rounds: Per decoding round, the pair
++            (num_draft_tokens, num_accepted_tokens), in emission order. None when
++            speculative decoding is off. The rounds tile `token_ids` exactly: a round
++            emits `num_accepted_tokens` accepted draft tokens followed by one token
++            from the target model, so the round lengths sum to `len(token_ids)`. That
++            last token is a correction when `num_accepted_tokens < num_draft_tokens`
++            and the bonus token when they are equal. Rounds with
++            `num_draft_tokens == 0` ran no speculation (the prefill step, or a decode
++            scheduled without a draft) and contribute a single token each.
+     """
+ 
+     index: int
+@@ -43,6 +52,7 @@
+     cumulative_logprob: float | None
+     logprobs: SampleLogprobs | None
+     routed_experts: np.ndarray | None = None  # [seq_len,layer_num,topk]
++    spec_rounds: list[tuple[int, int]] | None = None
+     finish_reason: str | None = None
+     stop_reason: int | str | None = None
+     lora_request: LoRARequest | None = None
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -195,6 +195,15 @@
+     # A value greater than 0 indicates that the output is corrupted.
+     num_nans_in_logits: int = 0
+ 
++    # This step's decoding round for the request: (num_draft_tokens,
++    # num_accepted_tokens), where num_draft_tokens is 0 on a step that ran no
++    # speculation. Set whenever speculative decoding is enabled and the step emitted
++    # tokens, so the rounds tile the output exactly. None otherwise, which keeps
++    # non-speculative workloads free of the field. The engine-wide SpecDecodingStats
++    # drops the request id, and this is the only place the pair survives per request.
++    # Appended last because array_like=True makes field order part of the wire format.
++    spec_round: tuple[int, int] | None = None
++
+     @property
+     def finished(self) -> bool:
+         return self.finish_reason is not None
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -178,6 +178,11 @@
+         # Routed experts accumulation (prompt + sample chunks)
+         self.routed_experts_chunks: list[np.ndarray] = []
+ 
++        # One (num_draft_tokens, num_accepted_tokens) entry per speculative-decoding
++        # round, in emission order. Steps that did not verify a draft contribute
++        # nothing, so this is shorter than the number of scheduler steps.
++        self.spec_rounds: list[tuple[int, int]] = []
++
+         # Stream Interval
+         self.stream_interval = stream_interval
+         self.sent_tokens_offset = 0  # Offset of sent tokens
+@@ -399,11 +404,16 @@
+         if finished and self.routed_experts_chunks:
+             routed_experts = np.concatenate(self.routed_experts_chunks, axis=0)
+ 
++        # Same policy as routed_experts: surface the whole record once, on finish.
++        # A delta consumer would otherwise have to stitch partial rounds itself.
++        spec_rounds = self.spec_rounds if finished and self.spec_rounds else None
++
+         return CompletionOutput(
+             index=self.request_index,
+             text=text,
+             token_ids=token_ids,
+             routed_experts=routed_experts,
++            spec_rounds=spec_rounds,
+             logprobs=logprobs,
+             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
+             finish_reason=str(finish_reason) if finished else None,
+@@ -624,6 +634,8 @@
+                 req_state.routed_experts_chunks.append(
+                     engine_core_output.routed_experts
+                 )
++            if engine_core_output.spec_round is not None:
++                req_state.spec_rounds.append(engine_core_output.spec_round)
+ 
+             if req_state.is_prefilling:
+                 if engine_core_output.prefill_stats is not None:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1414,10 +1414,15 @@
+             scheduled_spec_token_ids = (
+                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+             )
++            # How many draft tokens this step verified, 0 when it ran no speculation
++            # (a prefill step, or a decode scheduled without a draft). Recorded per
++            # request below so callers can locate the drafter's rejections.
++            num_draft_tokens_this_step = 0
+             if scheduled_spec_token_ids and generated_token_ids:
+                 num_draft_tokens = len(scheduled_spec_token_ids)
+                 num_accepted = len(generated_token_ids) - 1
+                 num_rejected = num_draft_tokens - num_accepted
++                num_draft_tokens_this_step = num_draft_tokens
+                 # num_computed_tokens represents the number of tokens
+                 # processed in the current step, considering scheduled
+                 # tokens and rejections. If some tokens are rejected,
+@@ -1459,6 +1464,15 @@
+                 request.status = RequestStatus.FINISHED_STOPPED
+                 stopped = True
+ 
++            spec_round: tuple[int, int] | None = None
++            if self.num_spec_tokens and new_token_ids:
++                # Every emitting step is recorded, including the ones that ran no
++                # speculation, so the rounds tile the output tokens exactly and a
++                # consumer never has to guess where in the response the speculative
++                # rounds begin. Counting off the post-trim list also absorbs any tail
++                # a stop condition just removed.
++                spec_round = (num_draft_tokens_this_step, len(new_token_ids) - 1)
++
+             if new_token_ids and self.structured_output_manager.should_advance(request):
+                 struct_output_request = request.structured_output_request
+                 assert struct_output_request is not None
+@@ -1565,6 +1579,7 @@
+                         trace_headers=request.trace_headers,
+                         routed_experts=routed_experts,
+                         num_nans_in_logits=request.num_nans_in_logits,
++                        spec_round=spec_round,
+                     )
+                 )
+             else:

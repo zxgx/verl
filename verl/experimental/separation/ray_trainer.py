@@ -657,6 +657,9 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         if rollout_data_dir:
             self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
 
+        # Asynchronously log a sample of rollout trajectories to wandb (if enabled)
+        self._maybe_log_rollout_generations(batch, timing_raw)
+
     def _fit_validate(self):
         metrics = self.metrics
         timing_raw = self.timing_raw

@@ -520,6 +520,14 @@ class PPOTrainer:
         self.use_reference_policy = need_reference_policy(self.config)
         self.use_teacher_policy = need_teacher_policy(self.config)
         self.replay_buffer = ReplayBuffer()
+        if self.config.actor_rollout_ref.rollout.get("seed") is not None:
+            # This trainer spawns the n rollouts of a prompt inside the agent loop rather
+            # than pre-repeating the batch, so RayPPOTrainer's per-request seed derivation
+            # does not apply here. Fail loudly instead of silently generating unseeded.
+            raise NotImplementedError(
+                "actor_rollout_ref.rollout.seed is not supported by main_ppo_sync yet. "
+                "Use verl.trainer.main_ppo for seeded rollouts, or unset rollout.seed."
+            )
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
 

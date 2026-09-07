@@ -54,6 +54,68 @@ class FSDPConfig:
     world_size: int
 
 
+def remap_aux_module_state_dict_for_hf(state_dict: dict, model) -> dict:
+    """Reconcile auxiliary-submodule weights with the base HF checkpoint layout.
+
+    A patched model may attach trainable side modules whose runtime parameter
+    names do not belong in the base HF checkpoint (e.g. the MTP head lives under
+    ``mtp_module.*`` at train time but the native Qwen3.5 checkpoint stores it as
+    ``mtp.*``; the DFlash draft lives under ``dflash_draft.*`` and is exported to
+    its own directory). Such keys must not leak into the base ``huggingface/``
+    safetensors under their runtime names.
+
+    For every prefix in ``model._aux_module_prefixes`` this:
+      * re-keys the weights to ``model._hf_aux_rename_prefixes[prefix]`` (and casts
+        them to the base weights' dtype) when a rename is declared, so they land
+        in the base checkpoint exactly as the original pretrained model stored
+        them (``mtp_module.* -> mtp.*``); or
+      * drops them otherwise (the submodule is exported separately, e.g. DFlash).
+
+    Fused, expert-parallel aux experts (``...experts.{gate_up,down}_proj``) are
+    **dropped** here even when a rename is declared: this rank-0 full state dict
+    only holds the EP-local slice, so the complete per-expert weights are
+    reconstructed collectively and merged in afterwards (see
+    ``model.collect_hf_expert_full_state``).
+
+    Returns the (possibly new) state dict; non-aux keys are passed through
+    untouched. A no-op when the model declares no aux prefixes.
+    """
+    aux_prefixes = tuple(getattr(model, "_aux_module_prefixes", ()) or ())
+    if not aux_prefixes:
+        return state_dict
+
+    rename = dict(getattr(model, "_hf_aux_rename_prefixes", {}) or {})
+    # Keep renamed aux tensors in the same dtype as the base weights so the
+    # exported safetensors is dtype-uniform like the input checkpoint.
+    ref_dtype = None
+    for key, value in state_dict.items():
+        if not key.startswith(aux_prefixes) and torch.is_floating_point(value):
+            ref_dtype = value.dtype
+            break
+
+    def _is_fused_expert_key(key: str) -> bool:
+        leaf = key.rsplit(".", 1)[-1]
+        return leaf in ("gate_up_proj", "down_proj") and key.endswith("experts." + leaf)
+
+    remapped = {}
+    for key, value in state_dict.items():
+        matched = next((p for p in aux_prefixes if key.startswith(p)), None)
+        if matched is None:
+            remapped[key] = value
+            continue
+        new_prefix = rename.get(matched)
+        if new_prefix is None:
+            continue  # drop: this submodule is exported to its own directory
+        if _is_fused_expert_key(key):
+            # EP-sharded fused experts: dropped here; the complete per-expert
+            # weights are injected by collect_hf_expert_full_state().
+            continue
+        if ref_dtype is not None and torch.is_floating_point(value):
+            value = value.to(ref_dtype)
+        remapped[new_prefix + key[len(matched) :]] = value
+    return remapped
+
+
 class FSDPCheckpointManager(BaseCheckpointManager):
     """
     Manage FSDP checkpointing in SPMD training.
@@ -343,6 +405,21 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             # offload to cpu to save LLMs which may be too large to fit in one GPU
             state_dict = get_fsdp_full_state_dict(self.model, offload_to_cpu=True, rank0_only=True)
 
+            # Collective (all ranks): reconstruct the EP-gathered expert weights
+            # so the single embedded HF file is complete -- the rank-0 full state
+            # dict only holds each rank's expert-parallel slice. For MoE bases
+            # this returns the full fused base experts (the transformers save hook
+            # unfuses them) plus the per-expert mtp.* head; a no-op (``{}``) for
+            # dense bases or models without the hook.
+            if fsdp_version(self.model) == 1:
+                _collect_model = self.model._fsdp_wrapped_module
+            else:
+                _collect_model = self.model
+            expert_full_state = None
+            _collect = getattr(_collect_model, "collect_hf_expert_full_state", None)
+            if _collect is not None:
+                expert_full_state = _collect()
+
             if self.rank == 0:
                 hf_local_path = os.path.join(local_path, "huggingface")
                 os.makedirs(hf_local_path, exist_ok=True)
@@ -375,6 +452,19 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                             f"Warning: {self.__class__.__name__}.save_checkpoint: Generation config file not found "
                             f"in, using a generation config created from the model config when saving hf_model."
                         )
+
+                # Reconcile auxiliary submodules (e.g. MTP head / DFlash draft)
+                # with the base layout: re-key the native ones (mtp_module.* ->
+                # mtp.*) so the export matches the input checkpoint, and drop the
+                # standalone ones that are saved to their own directory.
+                state_dict = remap_aux_module_state_dict_for_hf(state_dict, unwrap_model)
+
+                # Merge the collectively EP-gathered experts: full fused base
+                # experts (overwriting the EP-local slice) + the complete
+                # per-expert mtp.* head. save_pretrained's @use_experts save hook
+                # then unfuses the base experts to the per-expert input layout.
+                if expert_full_state:
+                    state_dict.update(expert_full_state)
 
                 drop_tied_target_keys(state_dict, save_model, model_config)
 

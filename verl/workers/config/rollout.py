@@ -20,7 +20,7 @@ from omegaconf import MISSING
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.disaggregation import DisaggregationConfig
-from verl.workers.config.model import MtpConfig
+from verl.workers.config.model import DFlashConfig, MtpConfig
 
 __all__ = [
     "SamplingConfig",
@@ -181,6 +181,14 @@ class RolloutConfig(BaseConfig):
     n: int = 1
     repetition_penalty: float = 1.0
 
+    # Base seed for reproducible generation. None (default) leaves sampling
+    # unseeded, so re-running a config draws different responses. When set, the
+    # engine seed becomes deterministic and every request carries its own seed
+    # derived from (step, prompt, rollout index) -- see verl.utils.seed. The n
+    # responses of a prompt still get distinct seeds, so group-relative advantages
+    # are unaffected. Only the vllm engine accepts a per-request seed.
+    seed: Optional[int] = None
+
     # Early termination threshold for multi-turn rollout in sglang.
     # Abort remaining requests when (1 - over_sample_rate) * total_requests are completed.
     over_sample_rate: float = 0.0
@@ -277,6 +285,8 @@ class RolloutConfig(BaseConfig):
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
 
+    dflash: DFlashConfig = field(default_factory=DFlashConfig)
+
     qat: Optional[dict] = None
 
     disaggregation: DisaggregationConfig = field(default_factory=DisaggregationConfig)
@@ -295,6 +305,12 @@ class RolloutConfig(BaseConfig):
                 "The 'mode' field is deprecated and will be removed in a future version.",
                 DeprecationWarning,
                 stacklevel=2,
+            )
+
+        if self.seed is not None and self.name != "vllm":
+            raise ValueError(
+                f"rollout.seed is only supported for the vllm engine, got rollout.name={self.name!r}. "
+                "Other engines would reject the per-request 'seed' sampling parameter."
             )
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:

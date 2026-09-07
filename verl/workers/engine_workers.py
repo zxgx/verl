@@ -194,6 +194,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
         if isinstance(grad_norm, torch.Tensor):
             grad_norm = grad_norm.detach().item()
         lr = metrics.pop("lr", None)
+        # Rank-identical by construction (the skip decision is made on the
+        # all-reduced grad norm), so no gather -- keep it a scalar for logging.
+        grad_step_skipped = metrics.pop("grad_step_skipped", None)
+        # Same for a co-trained auxiliary submodule's own grad norm / skip flag
+        # (e.g. ``dflash/grad_norm``): already all-reduced by its own clip.
+        aux_grad_metrics = {
+            key: metrics.pop(key) for key in list(metrics) if key.endswith(("/grad_norm", "/grad_step_skipped"))
+        }
 
         # For other metrics, we perform all gather in dp group (only if DP > 1)
         if dp_group is not None:
@@ -205,6 +213,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
             final_metrics["grad_norm"] = grad_norm
         if lr is not None:
             final_metrics["lr"] = lr
+        if grad_step_skipped is not None:
+            final_metrics["grad_step_skipped"] = grad_step_skipped
+        final_metrics.update(aux_grad_metrics)
 
         # log memory
         final_metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024**3)
@@ -430,6 +441,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_total_training_steps(self, total_training_steps):
+        """Rebuild the LR scheduler with the confirmed training horizon.
+
+        See ``BaseEngine.set_lr_scheduler_total_steps``. Used by fully-async training to
+        apply the exact (dataloader-aware) horizon after the scheduler was first built.
+        """
+        self.engine.set_lr_scheduler_total_steps(total_training_steps)
+
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """Hybrid worker that includes actor model, rollout and optional ref model.
@@ -642,7 +662,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
-        output = self.actor.infer_batch(data)
+        # When the DFlash drafter is trained with the vgrpo loss, piggyback its behavior
+        # log-prob recompute on this same (forward-only) actor pass: toggling the flag
+        # turns the draft branch on inside the eval forward, which attaches a full-sequence
+        # ``dflash_old_log_prob`` grid to the output (see the engine's ``forward_step``
+        # capture). This reuses the base target forward / hidden states rather than paying
+        # for a dedicated second pass. No-op (flag stays False) for SFT / non-vgrpo drafters.
+        engine = self.actor.engine
+        engine._dflash_compute_old_logp = engine.dflash_needs_old_logp()
+        try:
+            output = self.actor.infer_batch(data)
+        finally:
+            engine._dflash_compute_old_logp = False
 
         return output.cpu() if output is not None else None
 
@@ -662,6 +693,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def set_total_training_steps(self, total_training_steps):
+        """Rebuild the actor LR scheduler with the confirmed (dataloader-aware) horizon.
+
+        See ``BaseEngine.set_lr_scheduler_total_steps``. No-op for ref-only workers.
+        """
+        if getattr(self, "actor", None) is not None:
+            self.actor.engine.set_lr_scheduler_total_steps(total_training_steps)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "auto"):

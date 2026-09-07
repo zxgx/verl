@@ -37,6 +37,11 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
+# Sentinel prefix used by the trainer (DFlashConfig.drafter_weight_prefix) to mark
+# weights destined for the independent vLLM DFlash drafter. Must match the default
+# in verl.workers.config.model.DFlashConfig.
+DFLASH_DRAFTER_WEIGHT_PREFIX = "dflash_drafter."
+
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
 
 
@@ -169,20 +174,52 @@ class vLLMColocateWorkerExtension:
         spec = self.model_runner.vllm_config.speculative_config
         return spec is not None and spec.method == "mtp" and self._get_drafter_model() is not None
 
+    def _use_dflash_drafter_weight_sync(self):
+        """Return whether an independent vLLM DFlash drafter should be synced."""
+        spec = self.model_runner.vllm_config.speculative_config
+        return spec is not None and spec.method == "dflash" and self._get_drafter_model() is not None
+
+    def _fix_dflash_drafter_rope(self):
+        """Recompute the DFlash drafter's RoPE cos/sin cache after weight load.
+
+        The drafter's rotary embedding ``cos_sin_cache`` is a non-persistent
+        buffer, so it is not part of the synced weight stream. Under the
+        rollout's dummy-load init path it can be left as all-zeros.
+        """
+        drafter = self._get_drafter_model()
+        inner = getattr(drafter, "model", None)
+        layers = getattr(inner, "layers", None)
+        if layers is None:
+            return
+        with torch.no_grad():
+            for layer in layers:
+                attn = getattr(layer, "self_attn", None)
+                rotary_emb = getattr(attn, "rotary_emb", None) if attn is not None else None
+                cache = getattr(rotary_emb, "cos_sin_cache", None)
+                if rotary_emb is None or cache is None or not hasattr(rotary_emb, "_compute_cos_sin_cache"):
+                    continue
+                new_cache = rotary_emb._compute_cos_sin_cache().to(dtype=cache.dtype, device=cache.device)
+                cache.copy_(new_cache)
+        # Refresh the cached buffers (incl. _rope_cos_sin_cache reference) used by
+        # precompute_and_store_context_kv so it picks up the corrected cache.
+        if hasattr(inner, "_build_fused_kv_buffers"):
+            inner._build_fused_kv_buffers()
+
     def _iter_all_models(self):
         """Yield models that need weight updates.
 
-        Only vLLM MTP drafter sync is supported for now. Independent non-MTP
-        draft models are not compatible with actor weight loading through this path.
+        Supports the vLLM MTP drafter (shares the actor's weight stream) and the
+        independent DFlash drafter (receives prefixed weights routed in
+        ``_update_weights``).
         """
         yield self.model_runner.model
-        if self._use_mtp_drafter_weight_sync():
+        if self._use_mtp_drafter_weight_sync() or self._use_dflash_drafter_weight_sync():
             yield self._get_drafter_model()
 
     def _iter_all_models_with_config(self):
         """Yield (model, model_config) for models that need post-processing."""
         yield self.model_runner.model, self.model_runner.vllm_config.model_config
-        if self._use_mtp_drafter_weight_sync():
+        if self._use_mtp_drafter_weight_sync() or self._use_dflash_drafter_weight_sync():
             draft_cfg = self._get_draft_model_config()
             if draft_cfg is not None:
                 yield self._get_drafter_model(), draft_cfg
@@ -259,6 +296,10 @@ class vLLMColocateWorkerExtension:
             for model, model_config in self._iter_all_models_with_config():
                 process_weights_after_loading(model, model_config, self.device)
 
+        # Remove this after vllm support drafter's registered buffer offload/upload via sleep/wake_up.
+        if self._use_dflash_drafter_weight_sync():
+            self._fix_dflash_drafter_rope()
+
     def _update_weights(self, weights: list[tuple[str, torch.Tensor]], peft_config: dict, base_sync_done: bool):
         if peft_config and base_sync_done:
             weights = dict(weights)
@@ -284,8 +325,22 @@ class vLLMColocateWorkerExtension:
                     load_quanted_weights(weights, self.model_runner, is_drafter=True)
             else:
                 logger.info("Loading standard weights (non-FP8, async)")
+                dflash_sync = self._use_dflash_drafter_weight_sync()
+                base_model = self.model_runner.model
                 for model in self._iter_all_models():
-                    model.load_weights(weights)
+                    if not dflash_sync:
+                        model.load_weights(weights)
+                    elif model is base_model:
+                        # Base model must not see the prefixed drafter weights.
+                        model.load_weights(
+                            (n, t) for n, t in weights if not n.startswith(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        )
+                    else:
+                        # Independent DFlash drafter: only prefixed weights, prefix stripped.
+                        plen = len(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        model.load_weights(
+                            (n[plen:], t) for n, t in weights if n.startswith(DFLASH_DRAFTER_WEIGHT_PREFIX)
+                        )
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.

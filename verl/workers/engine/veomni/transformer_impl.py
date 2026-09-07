@@ -30,11 +30,18 @@ from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
 import verl.utils.torch_functional as verl_F
+from verl.models.transformers.dflash import (
+    apply_dflash_monkey_patch,
+    build_rmpad_loss_mask,
+    build_rmpad_response_layout,
+)
+from verl.models.transformers.mtp import apply_mtp_monkey_patch
 from verl.trainer.config import CheckpointConfig
+from verl.utils import perf_profiler
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import fsdp_version
+from verl.utils.fsdp_utils import fsdp_version, materialize_grad_norm
 from verl.utils.model import convert_weight_keys
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.ulysses import (
@@ -43,6 +50,7 @@ from verl.utils.ulysses import (
 )
 from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
 from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
+from verl.workers.engine.dflash_lr import attach_drafter_lr_schedule
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
@@ -57,6 +65,122 @@ from .utils import (
 )
 
 logger = logging.getLogger(__file__)
+
+
+def _split_draft_params_by_extra_parallel(
+    params: Sequence[torch.nn.Parameter],
+    *,
+    extra_parallel_names: Sequence[str],
+) -> tuple[dict[str, list[torch.nn.Parameter]], list[torch.nn.Parameter]]:
+    """Classify draft parameters by ExtraParallel (e.g. EP) FSDP mesh.
+
+    Matches the routing in ``veomni.optim.optimizer.build_extra_parallel_fsdp2_optimizer``
+    so DFlash tensors land on the same underlying AdamW as the base model.
+    """
+    per_ep: dict[str, list[torch.nn.Parameter]] = {name: [] for name in extra_parallel_names}
+    non_ep: list[torch.nn.Parameter] = []
+    for p in params:
+        if not p.requires_grad:
+            continue
+        placed = False
+        if isinstance(p, DTensor):
+            mesh = getattr(p, "device_mesh", None)
+            mesh_names = getattr(mesh, "mesh_dim_names", []) if mesh is not None else []
+            for para in extra_parallel_names:
+                if f"{para}_fsdp" in mesh_names:
+                    per_ep[para].append(p)
+                    placed = True
+                    break
+        if not placed:
+            non_ep.append(p)
+    return per_ep, non_ep
+
+
+class _ParamSubsetView:
+    """A subset of a parallelized model's parameters, shaped like a model for VeOmni's clip.
+
+    ``veomni.distributed.fsdp2.clip_grad_norm`` dispatches on the attributes a model carries
+    (``_extra_parallel_param_groups`` for the ExtraParallel reduction,
+    ``_fsdp_cpu_offload_enabled`` for the offload one) and otherwise reads ``parameters()``.
+    Handing it this view is what lets the same reduction clip one isolated parameter bucket
+    (policy vs DFlash draft vs MTP head) instead of the whole module.
+    """
+
+    def __init__(self, params, extra_parallel_groups=None, cpu_offload: bool = False):
+        self._params = list(params)
+        if extra_parallel_groups is not None:
+            self._extra_parallel_param_groups = extra_parallel_groups
+        self._fsdp_cpu_offload_enabled = cpu_offload
+
+    def parameters(self):
+        return iter(self._params)
+
+
+def _register_dflash_param_groups_multi_optimizer(
+    module: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    dflash_groups: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Add DFlash param groups to each sub-optimizer inside VeOmni ``MultiOptimizer``.
+
+    ``MultiOptimizer`` does not initialize ``torch.optim.Optimizer`` state (no
+    ``defaults``), so ``add_param_group`` must not be called on the wrapper.
+    Also extend ``module._extra_parallel_param_groups`` so EP-aware grad
+    clipping includes draft parameters.
+
+    Returns the created param-group dicts (the live objects appended to the
+    sub-optimizers, whose ``lr`` the scheduler updates in place) so callers can
+    read the current drafter LR for metric reporting.
+    """
+    ps = parallel_state.get_parallel_state()
+    optimizers_dict = getattr(optimizer, "optimizers_dict", None)
+    if optimizers_dict is None:
+        raise RuntimeError("Expected MultiOptimizer with optimizers_dict; got optimizer without optimizers_dict.")
+
+    ep_groups = getattr(module, "_extra_parallel_param_groups", None)
+    if ep_groups is None:
+        raise RuntimeError(
+            "DFlash + MultiOptimizer requires model._extra_parallel_param_groups "
+            "(set by VeOmni ExtraParallel+FSDP2 optimizer build). "
+            "If you hit this on a custom optimizer path, report the configuration."
+        )
+
+    created_groups: list[dict[str, Any]] = []
+    for group in dflash_groups:
+        group_opts = {k: v for k, v in group.items() if k != "params"}
+        per_ep, non_ep = _split_draft_params_by_extra_parallel(
+            group["params"],
+            extra_parallel_names=ps.extra_parallel_names,
+        )
+        for para in ps.extra_parallel_names:
+            plist = per_ep.get(para) or []
+            if not plist:
+                continue
+            sub = optimizers_dict.get(para)
+            if sub is None:
+                raise RuntimeError(
+                    f"DFlash training: draft has {para}-sharded parameters but the VeOmni "
+                    f"MultiOptimizer has no sub-optimizer key {para!r}. "
+                    "Unsupported optimizer / parallelism combination for DFlash."
+                )
+            new_group = {"params": plist, **group_opts}
+            sub.add_param_group(new_group)
+            created_groups.append(new_group)
+            ep_groups[para].extend(plist)
+
+        if non_ep:
+            sub = optimizers_dict.get("non_extra_parallel")
+            if sub is None:
+                raise RuntimeError(
+                    "DFlash training: draft has non-ExtraParallel parameters but the VeOmni "
+                    "MultiOptimizer has no 'non_extra_parallel' sub-optimizer."
+                )
+            new_group = {"params": non_ep, **group_opts}
+            sub.add_param_group(new_group)
+            created_groups.append(new_group)
+            ep_groups["non_extra_parallel"].extend(non_ep)
+
+    return created_groups
 
 
 class VeOmniEngine(FSDPEngine):
@@ -172,6 +296,83 @@ class VeOmniEngine(FSDPEngine):
         if self.enable_routing_replay:
             logger.info("VeOmniEngine: router_replay enabled, mode=%s", self._router_replay_mode)
 
+        # DFlash speculative-decoding draft (optional, gradient-isolated add-on).
+        # All draft logic lives in the model patch (verl/models/transformers/dflash);
+        # the engine only wires in a few generic hooks. The draft is attached as an
+        # FSDP-wrapped submodule of self.module, so its state (active flag, packed
+        # inputs, helper methods) lives on the module instance, not the engine.
+        self.dflash_config = getattr(self.model_config, "dflash", None)
+        self._dflash_train_enabled = (
+            self.dflash_config is not None
+            and self.dflash_config.enable
+            and self.dflash_config.enable_train
+            and not self.engine_config.forward_only
+        )
+        # Toggled on only for the dedicated behavior-log-prob pass so the (forward-only)
+        # log-prob path recomputes the drafter's ``old_log_prob`` for the vgrpo ratio.
+        self._dflash_compute_old_logp = False
+        # The draft is "present" on this engine (built + streamed to the rollout
+        # drafter) whenever it is trained OR used by the rollout. Frozen mode
+        # (enable_rollout=True, enable_train=False) builds + syncs the warm-started
+        # draft without computing any draft loss, so the colocate rollout drafter
+        # (which loads with load_format="dummy") receives real weights.
+        self._dflash_present = (
+            self.dflash_config is not None
+            and self.dflash_config.enable
+            and (self.dflash_config.enable_train or self.dflash_config.enable_rollout)
+            and not self.engine_config.forward_only
+        )
+        self._dflash_num_micro_batches = 1
+        # References to the draft's optimizer param-group dicts (when training). The LR
+        # scheduler updates each group's ``lr`` in place, so reading ``group["lr"]`` here
+        # yields the current drafter LR for metric reporting (see _maybe_compute_dflash_loss).
+        self._dflash_optim_groups: list[dict[str, Any]] = []
+        if self._dflash_train_enabled and not self.use_remove_padding:
+            # The frozen path never runs the draft forward, so the rmpad loss-mask
+            # requirement only applies when actually training the draft.
+            raise RuntimeError("DFlash RL training requires model.use_remove_padding=True.")
+        if self._dflash_present:
+            logger.info(
+                "VeOmniEngine: DFlash draft %s (block_size=%d, ulysses_parallel_size=%d).",
+                "training enabled" if self._dflash_train_enabled else "frozen (rollout-only, not trained)",
+                self.dflash_config.block_size,
+                self.ulysses_sequence_parallel_size,
+            )
+
+        # MTP native speculative head (optional, gradient-isolated add-on). Mirrors
+        # the DFlash wiring; all head logic lives in verl/models/transformers/mtp.
+        self.mtp_config = getattr(self.model_config, "mtp", None)
+        self._mtp_train_enabled = (
+            self.mtp_config is not None
+            and self.mtp_config.enable
+            and self.mtp_config.enable_train
+            and not self.engine_config.forward_only
+        )
+        self._mtp_present = (
+            self.mtp_config is not None
+            and self.mtp_config.enable
+            and (self.mtp_config.enable_train or self.mtp_config.enable_rollout)
+            and not self.engine_config.forward_only
+        )
+        self._mtp_num_micro_batches = 1
+        # Drafter-only SFT warm-up: freeze the target model and train only the MTP
+        # head. Only meaningful while the MTP loss is actually being optimized.
+        self._mtp_freeze_base = self._mtp_train_enabled and bool(getattr(self.mtp_config, "freeze_base", False))
+        if self._dflash_present and self._mtp_present:
+            raise RuntimeError(
+                "DFlash and MTP speculative heads cannot be enabled together on the VeOmni engine; "
+                "enable exactly one of model.dflash / model.mtp."
+            )
+        if self._mtp_train_enabled and not self.use_remove_padding:
+            raise RuntimeError("MTP RL training requires model.use_remove_padding=True.")
+        if self._mtp_present:
+            logger.info(
+                "VeOmniEngine: MTP head %s (loss_type=%s, ulysses_parallel_size=%d).",
+                "training enabled" if self._mtp_train_enabled else "frozen (rollout-only, not trained)",
+                self.mtp_config.loss_type,
+                self.ulysses_sequence_parallel_size,
+            )
+
     def initialize(self):
         """
         Build the model, optimizer, and learning rate scheduler under VeOmni.
@@ -203,7 +404,15 @@ class VeOmniEngine(FSDPEngine):
                     "actor.model.use_remove_padding=True or "
                     "router_replay.mode='disabled'."
                 )
-            self._router_replay = VeOmniRouterReplay(sp_group=self.ulysses_parallel_group)
+            # Mirror the forward path's seqlen-bucket padding (see
+            # FSDPEngine.prepare_model_inputs -> ulysses_pad_and_slice_inputs,
+            # pad_to_multiple=seqlen_bucket_size) so REPLAY slices targets/mask
+            # to the SAME per-rank length as the native router's top_indices.
+            seqlen_bucket = getattr(self.engine_config, "seqlen_bucket_size", 1)
+            self._router_replay = VeOmniRouterReplay(
+                sp_group=self.ulysses_parallel_group,
+                pad_to_multiple=seqlen_bucket if seqlen_bucket and seqlen_bucket > 1 else 1,
+            )
             # Fails loudly if the VeOmni build in the environment does not
             # export `set_active_replay` yet (plan requires upgrading VeOmni
             # or disabling router_replay).
@@ -254,8 +463,238 @@ class VeOmniEngine(FSDPEngine):
             lr_warmup_ratio=optim_config.lr_warmup_steps_ratio,
             lr_start=optim_config.lr_start,
         )
+        attach_drafter_lr_schedule(
+            lr_scheduler, self._dflash_optim_groups, self.dflash_config, optim_config.total_training_steps
+        )
 
         return lr_scheduler
+
+    def set_lr_scheduler_total_steps(self, total_training_steps: int):
+        self.optimizer_config.total_training_steps = total_training_steps
+        if getattr(self, "optimizer", None) is None:
+            return
+        self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
+        # FSDPCheckpointManager caches the scheduler object passed at construction time.
+        # Repoint it to the rebuilt scheduler so checkpoint save/resume operate on the
+        # scheduler that training actually uses. This method is invoked before the first
+        # optimizer step (and, on resume, before load_checkpoint), so no progress is lost.
+        if getattr(self, "checkpoint_manager", None) is not None:
+            self.checkpoint_manager.lr_scheduler = self.lr_scheduler
+
+    def _dflash_shard_fn(self, transformer):
+        """FSDP2-shard the DFlash draft body to mirror the base model's policy.
+
+        Sharding the draft as its own FSDP unit means FSDP handles gradient
+        reduction across data-parallel ranks (no manual all-reduce needed).
+        Mirrors veomni's ``parallelize_model_fsdp2`` (bf16 params, fp32 reduce).
+        """
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+
+        ps = parallel_state.get_parallel_state()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+        }
+        # The base model is upcast to fp32 + sharded with a bf16 forward / fp32
+        # reduce mixed-precision policy by veomni; match it for the draft.
+        fsdp_kwargs["mp_policy"] = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        )
+        transformer = transformer.float()
+        for layer in transformer.layers:
+            fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _build_dflash(self, module, optimizer, train: bool = True):
+        """Apply the DFlash model patch and (when training) register its optimizer group.
+
+        The patch attaches an FSDP-sharded ``dflash_draft`` submodule + a wrapped
+        forward that computes the gradient-isolated draft loss.
+
+        When ``train`` is True we add the draft params as a dedicated optimizer
+        group (own lr / weight decay) so the base policy's optimization is
+        untouched. When ``train`` is False (frozen / rollout-only) we require a
+        warm-started draft, freeze its parameters, and skip the optimizer group:
+        the draft is only built so its weights can be streamed to the rollout
+        drafter.
+        """
+        freeze_base = getattr(self.dflash_config, "freeze_base", False)
+        apply_dflash_monkey_patch(
+            module,
+            self.dflash_config,
+            device=get_device_id(),
+            param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
+            shard_fn=self._dflash_shard_fn,
+            # Require a warm-started draft unless this is from-scratch drafter SFT
+            # (freeze_base). Frozen rollout (train=False) AND RL co-training
+            # (train=True, freeze_base=False) both want a real draft checkpoint and
+            # should fail loudly on a missing/mistyped draft_model_path rather than
+            # silently random-initializing.
+            require_warmstart=not (train and freeze_base),
+            # Sync the drafter's fused-kernel selection with the base model so the
+            # hand-written Qwen3 drafter benefits from the same Liger RMSNorm /
+            # SwiGLU kernels (the drafter is not covered by veomni's codegen patch).
+            rms_norm_implementation=self.engine_config.rms_norm_implementation,
+            swiglu_mlp_implementation=self.engine_config.swiglu_mlp_implementation,
+        )
+        if train and freeze_base:
+            # Drafter SFT: freeze the base verifier so only the draft trains. The base
+            # forward still runs (the draft reads its detached hidden states). The
+            # optimizer was already built over the then-trainable base, so freezing now
+            # just leaves those params with no gradient and the optimizer skips them.
+            for name, param in module.named_parameters():
+                if "dflash_draft" not in name:
+                    param.requires_grad_(False)
+        if train:
+            dflash_groups = list(module.dflash_optimizer_param_groups())
+            if getattr(optimizer, "_is_multi_optimizer", False):
+                self._dflash_optim_groups = _register_dflash_param_groups_multi_optimizer(
+                    module, optimizer, dflash_groups
+                )
+            else:
+                for group in dflash_groups:
+                    optimizer.add_param_group(group)
+                self._dflash_optim_groups = dflash_groups
+        else:
+            module.dflash_draft.requires_grad_(False)
+        log_gpu_memory_usage("After build DFlash draft", logger=logger)
+
+    def _mtp_shard_fn(self, transformer):
+        """FSDP2-shard the MTP head (mirrors ``_dflash_shard_fn``)."""
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+
+        ps = parallel_state.get_parallel_state()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+            "mp_policy": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=True,
+            ),
+        }
+        transformer = transformer.float()
+        for layer in transformer.layers:
+            fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _mtp_moe_shard_fn(self, transformer):
+        """Parallelize the MoE MTP head: EP-slice experts + FSDP2 (mirrors the base).
+
+        Replicates the expert-parallel path of veomni's ``parallelize_model_fsdp2``
+        on the standalone MTP submodule so its experts ride the *same* fused MoE
+        kernel + EP all-to-all as the base policy:
+
+        1. ``ParallelPlan.apply`` slices the fused ``experts.{gate_up,down}_proj``
+           along the expert dim onto the ``ep`` mesh (each rank keeps 256/ep_size
+           experts).
+        2. ``fully_shard`` each layer's experts on the ``ep_fsdp`` sub-mesh
+           (``Shard(1)``) with the EP gradient-divide factor, so their grads are
+           DTensors on the ``ep_fsdp`` mesh and the VeOmni ``MultiOptimizer``
+           routes them to the dedicated EP sub-optimizer.
+        3. ``fully_shard`` the rest of each layer (attention / gate / shared
+           expert / norms) and the root on the regular ``fsdp_mesh``.
+        """
+        from torch.distributed._composable.fsdp import MixedPrecisionPolicy, fully_shard
+        from torch.distributed._tensor import Shard
+        from veomni.distributed.parallel_plan import ParallelPlan
+
+        ps = parallel_state.get_parallel_state()
+        transformer = transformer.float()
+        fsdp_kwargs = {
+            "mesh": ps.fsdp_mesh,
+            "reshard_after_forward": getattr(self.engine_config, "reshard_after_forward", True),
+            "mp_policy": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                cast_forward_inputs=True,
+            ),
+        }
+
+        if ps.ep_enabled:
+            ep_plan = {
+                "ep": {
+                    "layers.*.mlp.experts.gate_up_proj": Shard(0),
+                    "layers.*.mlp.experts.down_proj": Shard(0),
+                }
+            }
+            ParallelPlan(extra_parallel_plan=ep_plan).apply(
+                transformer, {"ep": ps.extra_parallel_fsdp_device_mesh["ep"]}
+            )
+            ep_fsdp_kwargs = dict(fsdp_kwargs)
+            ep_fsdp_kwargs["mesh"] = ps.extra_parallel_fsdp_device_mesh["ep"]["ep_fsdp"]
+            ep_fsdp_kwargs["shard_placement_fn"] = lambda param: Shard(1)
+            grad_divide = ps.ep_gradient_divide_factor
+            for layer in transformer.layers:
+                experts = layer.mlp.experts
+                fully_shard(experts, **ep_fsdp_kwargs)
+                experts.set_gradient_divide_factor(grad_divide)
+                fully_shard(layer, **fsdp_kwargs)
+        else:
+            for layer in transformer.layers:
+                fully_shard(layer, **fsdp_kwargs)
+        fully_shard(transformer, **fsdp_kwargs)
+        return transformer
+
+    def _build_mtp(self, module, optimizer, train: bool = True):
+        """Apply the MTP model patch and (when training) register its optimizer group.
+
+        Dense bases use FSDP-only sharding (``_mtp_shard_fn``); MoE bases use the
+        EP-aware ``_mtp_moe_shard_fn`` so the MTP experts shard + run exactly like
+        the base policy's experts. Sequence parallelism (Ulysses) is supported in
+        both (the per-token loss is partitioned across the SP group in
+        ``mtp_train_forward``); EP for the dense head is a no-op (no experts).
+        """
+        from verl.models.transformers.mtp.builder import get_text_config, is_moe_base
+
+        is_moe = is_moe_base(get_text_config(self.model_config.hf_config))
+        shard_fn = self._mtp_moe_shard_fn if is_moe else self._mtp_shard_fn
+        apply_mtp_monkey_patch(
+            module,
+            self.mtp_config,
+            self.model_config.hf_config,
+            self.model_config.local_path,
+            device=get_device_id(),
+            param_dtype=torch.float32 if self.engine_config.mixed_precision else torch.bfloat16,
+            shard_fn=shard_fn,
+            require_warmstart=not train,
+        )
+        if train:
+            mtp_groups = list(module.mtp_optimizer_param_groups())
+            if getattr(optimizer, "_is_multi_optimizer", False):
+                _register_dflash_param_groups_multi_optimizer(module, optimizer, mtp_groups)
+            else:
+                for group in mtp_groups:
+                    optimizer.add_param_group(group)
+        else:
+            module.mtp_module.requires_grad_(False)
+        log_gpu_memory_usage("After build MTP head", logger=logger)
+
+    def _freeze_base_for_drafter_sft(self, module) -> None:
+        """Freeze every base/target parameter so only the speculative head trains.
+
+        Used by the drafter SFT warm-up (``mtp.freeze_base=True``): the MTP head is
+        gradient-isolated from the base already, so freezing the base leaves the MTP
+        loss as the sole trainable objective (the base CE term has no trainable
+        leaves and becomes a frozen perplexity diagnostic). The MTP / DFlash
+        submodules keep their ``requires_grad`` so they remain trainable.
+        """
+        aux_prefixes = ("mtp_module.", "dflash_draft.")
+        num_frozen = 0
+        for name, p in module.named_parameters():
+            if name.startswith(aux_prefixes):
+                continue
+            if p.requires_grad:
+                p.requires_grad_(False)
+                num_frozen += 1
+        logger.info(
+            "VeOmniEngine: drafter SFT warm-up — froze %d base parameter tensor(s); training the MTP head only.",
+            num_frozen,
+        )
 
     def _get_model_config_path(self):
         """Return the config path (or PretrainedConfig) for build_foundation_model.
@@ -290,6 +729,20 @@ class VeOmniEngine(FSDPEngine):
         )
         log_gpu_memory_usage("After load base model", logger=logger)
 
+        # Qwen3.5's GatedDeltaNet (linear-attention) layers dispatch to FLA Triton
+        # kernels (l2norm / causal_conv1d / fused gated-(RMS)Norm) whose autotune key
+        # and a ``tl.constexpr`` both specialize on ``NB`` = a coarse bucket of the
+        # packed token count. ``NB`` is *unused inside the kernel bodies*, yet under
+        # RL (fixed #sequences per micro-batch ⇒ variable token count) it keeps
+        # crossing buckets and forces re-autotune + JIT recompile long past warmup.
+        # Swap in NB-free wrappers (numerically identical; single compilation) so
+        # linear-attention compilation is token-count-independent.
+        model_type = getattr(getattr(module, "config", None), "model_type", "") or ""
+        if model_type.startswith("qwen3_5"):
+            from verl.models.transformers.qwen3_5_nb_free_kernels import apply_qwen3_5_nb_free_kernel_patch
+
+            apply_qwen3_5_nb_free_kernel_patch()
+
         # Applies parallel strategies to the model.
         log_gpu_memory_usage("Before parallelize model", logger=logger)
         module = build_parallelize_model(
@@ -311,6 +764,20 @@ class VeOmniEngine(FSDPEngine):
         if not self.engine_config.forward_only:
             # Initialize optimizer with model parameters and config settings
             optimizer = self._build_optimizer(module)
+            # Build the DFlash draft + dedicated optimizer param group BEFORE the
+            # scheduler so its base lr is tracked by the lr schedule. Frozen mode
+            # (present but not trained) builds + freezes the draft without an
+            # optimizer group so it can still be synced to the rollout drafter.
+            if self._dflash_present:
+                self._build_dflash(module, optimizer, train=self._dflash_train_enabled)
+            if self._mtp_present:
+                self._build_mtp(module, optimizer, train=self._mtp_train_enabled)
+            # Drafter-only SFT warm-up: freeze the target model after the optimizer
+            # (and MTP group) are built. The base tensors stay in the optimizer
+            # groups but receive no gradient, so AdamW skips them and allocates no
+            # optimizer state for them; only the MTP head is updated.
+            if self._mtp_freeze_base:
+                self._freeze_base_for_drafter_sft(module)
             # Create learning rate scheduler with warmup and decay settings
             lr_scheduler = self._build_lr_scheduler(optimizer)
         else:
@@ -384,23 +851,123 @@ class VeOmniEngine(FSDPEngine):
                 log_dict[k] = v
         wandb.log(log_dict, step=self._moe_monitor_step)
 
-    def optimizer_step(self):
+    def _clip_param_subset_norm_(self, params, max_norm: float, norm_type: float = 2.0) -> torch.Tensor:
+        """Clip one isolated bucket through VeOmni's own (mesh-aware) grad-norm reduction.
+
+        Under expert parallelism a bucket spans two device meshes -- experts are sharded on
+        ``<para>_fsdp`` and everything else on ``dp_shard_sp`` -- and the generic util stacks
+        all per-parameter norms into one op, which DTensor rejects across meshes. VeOmni's
+        ``clip_grad_norm`` instead reduces each mesh's local p-th powers over that mesh's own
+        process groups, so it is also the only reduction that counts an expert gradient once
+        rather than once per EP rank. Feeding it a subset view of the model's ExtraParallel
+        groups keeps that math while restricting it to this bucket.
         """
-        Perform an optimization step using the optimizer.
+        from veomni.distributed.fsdp2 import clip_grad_norm as veomni_clip_grad_norm
+
+        params = list(params)
+        groups = getattr(self.module, "_extra_parallel_param_groups", None)
+        subset_groups = None
+        if groups is not None:
+            owner = {id(p): key for key, plist in groups.items() for p in plist}
+            subset_groups = {key: [] for key in groups}
+            unregistered = []
+            for param in params:
+                key = owner.get(id(param))
+                if key is None:
+                    unregistered.append(param)
+                else:
+                    subset_groups[key].append(param)
+            if unregistered:
+                # Registered in no optimizer group: fall back to the mesh the param is
+                # actually sharded on, so its norm is still reduced over that mesh's groups
+                # instead of being counted as a dense one.
+                names = parallel_state.get_parallel_state().extra_parallel_names
+                per_para, non_para = _split_draft_params_by_extra_parallel(unregistered, extra_parallel_names=names)
+                for para, plist in per_para.items():
+                    subset_groups.setdefault(para, []).extend(plist)
+                subset_groups.setdefault("non_extra_parallel", []).extend(non_para)
+
+        view = _ParamSubsetView(
+            params,
+            extra_parallel_groups=subset_groups,
+            cpu_offload=getattr(self.module, "_fsdp_cpu_offload_enabled", False),
+        )
+        return veomni_clip_grad_norm(view, max_norm, norm_type=norm_type)
+
+    def _clip_grads(self, aux_max_norms: dict[str, float]):
+        """VeOmni's whole-module clip path; isolated (per-submodule) clipping is inherited.
+
+        Mirrors :meth:`FSDPEngine._clip_grads` but keeps VeOmni's own backend selection for
+        the no-aux case: its parallelized module exposes ``clip_grad_norm_`` under FSDP1 and
+        falls back to the generic util otherwise.
         """
+        if aux_max_norms:
+            return super()._clip_grads(aux_max_norms)
+
+        self.aux_grad_norms: dict[str, float] = {}
         if hasattr(self.module, "clip_grad_norm_"):
             grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.module.parameters(), self.optimizer_config.clip_grad)
+        return materialize_grad_norm(grad_norm), None
 
-        if isinstance(grad_norm, DTensor):
-            grad_norm = grad_norm.full_tensor()
+    def optimizer_step(self):
+        """
+        Perform an optimization step using the optimizer.
 
+        The DFlash draft / MTP head are FSDP-sharded submodules of ``self.module``, so their
+        gradients are reduce-scattered by FSDP alongside the base params. They are clipped
+        under their *own* global norm (``dflash.max_grad_norm`` / ``mtp.max_grad_norm``) so
+        that neither side's gradient magnitude can rescale the other's update; ``grad_norm``
+        below is therefore the policy's own norm.
+        """
+        grad_norm, isolated = self._clip_grads(self._aux_clip_max_norms())
+        if isolated is not None:
+            self._drop_nonfinite_aux_grads(isolated)
+
+        # Lazily build the grad-spike skipper (optim.grad_spike_skip_factor).
+        skipper = getattr(self, "_grad_spike_skipper", None)
+        if skipper is None and getattr(self.optimizer_config, "grad_spike_skip_factor", None):
+            from verl.utils.grad_spike import GradSpikeSkipper
+
+            skipper = GradSpikeSkipper(
+                factor=self.optimizer_config.grad_spike_skip_factor,
+                window=self.optimizer_config.grad_spike_skip_window,
+                min_history=self.optimizer_config.grad_spike_skip_min_history,
+                max_consecutive_skips=getattr(self.optimizer_config, "grad_spike_skip_max_consecutive", 8),
+            )
+            self._grad_spike_skipper = skipper
+
+        self.grad_step_skipped = False
         # if grad_norm is not finite, skip the update
         if not torch.isfinite(grad_norm):
             print(f"WARN: grad_norm is not finite: {grad_norm}")
-            self.optimizer.zero_grad()
+            self.grad_step_skipped = True
+            if self._skip_policy_update(isolated):
+                self.optimizer.step()
+        elif skipper is not None and skipper.should_skip(grad_norm.item()):
+            # A clipped-but-misdirected spike update can collapse the model;
+            # dropping this one step is far cheaper than the recovery (see
+            # verl/utils/grad_spike.py). The pre-clip norm is identical on all
+            # ranks (all-reduced by the clip), so every rank skips
+            # consistently. The LR schedule still advances. The skipper tracks the
+            # policy's own norm, so a co-trained drafter's spikes neither trigger nor
+            # mask a policy skip, and its update survives one.
+            print(
+                f"WARN: grad spike: norm {grad_norm.item():.3f} > {skipper.factor:g} x "
+                f"median {skipper.last_median:.3f} (ratio {skipper.last_ratio:.1f}); "
+                f"skipping optimizer step"
+            )
+            self.grad_step_skipped = True
+            if self._skip_policy_update(isolated):
+                self.optimizer.step()
         else:
+            if skipper is not None and skipper.last_escape:
+                print(
+                    f"WARN: grad spike persisted for {skipper.max_consecutive_skips} consecutive steps; "
+                    f"treating norm {grad_norm.item():.3f} as a regime shift -- applying (clipped) "
+                    f"updates again and re-learning the baseline"
+                )
             self.optimizer.step()
         return grad_norm.item()
 
@@ -436,6 +1003,21 @@ class VeOmniEngine(FSDPEngine):
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
 
+        # Record local micro-batch count so the DFlash / MTP branch can normalize
+        # its loss for gradient accumulation (matches SpecForge accumulation_steps).
+        self._dflash_num_micro_batches = max(len(micro_batches), 1)
+        self._mtp_num_micro_batches = self._dflash_num_micro_batches
+
+        # Open a DFlash lm_head cache scope for this pass: the base weights are constant
+        # across these micro-batches (the optimizer only steps between passes), so the
+        # branch all-gathers the shared (V, H) head once and reuses the clone instead of
+        # re-gathering per micro-batch. Cleared in the finally so a later weight update
+        # re-gathers. See monkey_patch._dflash_cached_lm_head.
+        dflash_lm_head_cache = self._dflash_present and hasattr(self.module, "_dflash_lm_head_full")
+        if dflash_lm_head_cache:
+            self.module._dflash_lm_head_full = None
+            self.module._dflash_lm_head_cache_on = True
+
         # Router replay state machine: decide RECORD vs REPLAY for this step.
         # RECORD: R2 compute_log_prob (forward_only=True).
         # REPLAY: R2 actor update, or R3 always (forward_only=True and False).
@@ -470,12 +1052,12 @@ class VeOmniEngine(FSDPEngine):
                     tu.assign_non_tensor_data(micro_batch, "_router_replay_pad_size_out", pad_size_per_mb)
                     tu.assign_non_tensor_data(micro_batch, "_router_replay_cu_seqlens_out", cu_seqlens_per_mb)
 
-                with self.model_fwd_context:
+                with perf_profiler.record(perf_profiler.MICRO_FORWARD, align=True), self.model_fwd_context:
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only
                     )
                 if not forward_only:
-                    with self.model_bwd_context:
+                    with perf_profiler.record(perf_profiler.MICRO_BACKWARD, align=True), self.model_bwd_context:
                         loss.backward()
 
                 output_lst.append(meta_info)
@@ -527,6 +1109,11 @@ class VeOmniEngine(FSDPEngine):
         finally:
             if rr_active:
                 self._router_replay.clear()
+            if dflash_lm_head_cache:
+                # Free the cached (V, H) head and close the scope so the next pass
+                # re-gathers against possibly-updated base weights.
+                self.module._dflash_lm_head_cache_on = False
+                self.module._dflash_lm_head_full = None
 
     def get_data_parallel_rank(self):
         return parallel_state.get_parallel_state().device_mesh.get_local_rank("dp")
@@ -619,6 +1206,20 @@ class VeOmniEngine(FSDPEngine):
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
 
+        if self._dflash_train_enabled and hasattr(self.module, "save_dflash_checkpoint"):
+            import os
+
+            # DFlash is a standalone drafter: export it to its own directory
+            # (separate target + drafter dirs, matching the input layout).
+            # Collective gather inside; only rank 0 writes the files.
+            self.module.save_dflash_checkpoint(os.path.join(local_path, "dflash"))
+
+        # NOTE: the MTP head is intentionally NOT written to a standalone ``mtp/``
+        # directory. The native Qwen3.5 layout stores ``mtp.*`` *inside* the base
+        # safetensors, so the trained head is embedded into the single
+        # ``huggingface/`` checkpoint by the checkpoint manager (via the aux
+        # rename + collect_hf_expert_full_state EP gather), matching the input.
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
@@ -649,6 +1250,33 @@ class VeOmniEngine(FSDPEngine):
         params = self.module.state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
+        # Auxiliary submodules (e.g. the DFlash draft) must not be streamed to the
+        # base rollout model; they are emitted separately via iter_drafter_weights.
+        aux_prefixes = tuple(getattr(self.module, "_aux_module_prefixes", ()))
+        # Stream the drafter whenever the draft is present (trained or frozen), so the
+        # colocate rollout drafter (load_format="dummy") receives real weights.
+        emit_drafter = self._dflash_present and hasattr(self.module, "iter_drafter_weights")
+
+        # Capture the drafter source refs (detached snapshots of embed/lm_head/draft
+        # body) BEFORE offloading. Like the base `state_dict()` snapshot above, these
+        # detached refs stay pinned to their GPU storage across the CPU offload, so
+        # the lazy full-tensor gathers in the generator run as fast GPU all-gathers.
+        # Capturing them lazily (post-offload) would instead force slow CPU
+        # all-gathers + host->device copies (observed ~11s for a 4B drafter).
+        drafter_sources = (
+            self.module.drafter_weight_sources()
+            if emit_drafter and hasattr(self.module, "drafter_weight_sources")
+            else None
+        )
+
+        # MTP head: streamed under its native mtp.* names in the SAME (un-prefixed)
+        # stream as the base weights. The vLLM base model skips mtp.* while the vLLM
+        # MTP drafter loads them, so no prefix routing is needed (unlike DFlash).
+        emit_mtp = self._mtp_present and hasattr(self.module, "iter_mtp_weights")
+        mtp_sources = (
+            self.module.mtp_weight_sources() if emit_mtp and hasattr(self.module, "mtp_weight_sources") else None
+        )
+
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
 
@@ -659,6 +1287,8 @@ class VeOmniEngine(FSDPEngine):
 
         def param_generator():
             for name, param in params.items():
+                if aux_prefixes and name.startswith(aux_prefixes):
+                    continue
                 unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
 
                 is_expert_layer = "mlp.experts." in name
@@ -680,6 +1310,17 @@ class VeOmniEngine(FSDPEngine):
                     else:
                         yield name, unsharded_tensor
 
+            if emit_drafter:
+                # Emit the standalone DFlash drafter weights (base embed/lm_head +
+                # trained draft body), prefixed so the colocate worker routes them
+                # only to the independent vLLM DFlash drafter. Sources were captured
+                # pre-offload so these gathers stay on GPU.
+                yield from self.module.iter_drafter_weights(sources=drafter_sources)
+
+            if emit_mtp:
+                # Emit the trained MTP head under mtp.* (un-prefixed stream).
+                yield from self.module.iter_mtp_weights(sources=mtp_sources)
+
         # TODO: support VeOmni LoRA
         return param_generator(), None
 
@@ -693,6 +1334,16 @@ class EngineEvalModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        if hasattr(self.engine.module, "_dflash_active"):
+            # The draft branch stays off for a plain log-prob recompute, but is turned on
+            # when ``_dflash_compute_old_logp`` is set (vgrpo drafter) so the drafter's
+            # behavior ``old_log_prob`` rides this same forward-only actor pass that
+            # recomputes the base old log-prob -- no dedicated second forward.
+            self.engine.module._dflash_active = self.engine._dflash_train_enabled and getattr(
+                self.engine, "_dflash_compute_old_logp", False
+            )
+        if hasattr(self.engine.module, "_mtp_active"):
+            self.engine.module._mtp_active = False
         self.engine.module.train()
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -719,6 +1370,12 @@ class EngineTrainModeCtx(BaseEngineCtx):
         super().__enter__()
         self.prev_sp_group = get_ulysses_sequence_parallel_group()
         set_ulysses_sequence_parallel_group(self.engine.ulysses_parallel_group)
+        if hasattr(self.engine.module, "_dflash_active"):
+            # Only activate the draft branch (capture hooks + loss) when training.
+            # In frozen mode the draft is present but never run on the trainer.
+            self.engine.module._dflash_active = self.engine._dflash_train_enabled
+        if hasattr(self.engine.module, "_mtp_active"):
+            self.engine.module._mtp_active = self.engine._mtp_train_enabled
         # TODO: Switch to eval mode after Integrating the CI environment
         # VeOmni (ref: https://github.com/ByteDance-Seed/VeOmni/pull/421)
         self.engine.module.train()
@@ -847,6 +1504,10 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         self._apply_veomni_input_transforms(model_inputs, micro_batch)
 
+        # MTP: hand the patched base forward the packed per-sample inputs it needs.
+        if self._mtp_train_enabled and getattr(self.module, "_mtp_active", False):
+            self._set_mtp_inputs(micro_batch, output_args)
+
         # Activate VeOmni's chunk_logprobs path: ForCausalLMLoss short-circuits
         # to per-token log_probs/entropy on return_log_probs=True. Pass the
         # already-rolled labels as shift_labels so chunk_logprobs skips its
@@ -895,6 +1556,290 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         self._maybe_push_router_replay_state(micro_batch, output_args)
 
         return model_inputs, output_args
+
+    def _set_dflash_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
+        """Stash the packed per-sample inputs the patched forward's draft branch needs.
+
+        The heavy DFlash logic (anchor sampling, masks, loss, metrics) lives in the
+        model patch; here we only marshal the packed ``input_ids``, sample
+        boundaries and a packed response loss-mask off the micro-batch, plus the
+        Ulysses SP context (group / size / rank and the base model's ``pad_size``)
+        so the patch can gather the sequence-sharded context hidden states and
+        partition the draft blocks across the SP group.
+        """
+        input_ids_nested = micro_batch["input_ids"]
+        cu_seqlens = input_ids_nested.offsets()
+        input_ids_flat = input_ids_nested.values()  # (total_nnz,)
+
+        # RL micro-batches carry a padded `response_mask`; SFT micro-batches carry a
+        # packed per-token `loss_mask` (1 on the supervised/assistant tokens) that is
+        # already the per-token target mask the draft wants, so it's used verbatim.
+        response_mask = micro_batch.get("response_mask", None)
+        resp_sel = None
+        response_lens = None
+        if response_mask is not None:
+            loss_mask_flat, resp_sel, response_lens = build_rmpad_response_layout(
+                response_mask, cu_seqlens, input_ids_flat.numel()
+            )
+        else:
+            loss_mask = micro_batch.get("loss_mask", None)
+            if loss_mask is None:
+                raise RuntimeError("DFlash training requires 'response_mask' or 'loss_mask' in the micro-batch.")
+            loss_mask_values = loss_mask.values() if hasattr(loss_mask, "values") else loss_mask.reshape(-1)
+            loss_mask_flat = loss_mask_values.reshape(-1).float()
+
+        # Full (pre-SP-slice) packed RoPE positions from the base input. mRoPE packs
+        # them as (rope_dim, total_nnz); the draft uses standard 1D RoPE, so take the
+        # first (temporal) component, mirroring _prepare_veomni_flash_attention_kwargs.
+        position_ids_nested = micro_batch.get("position_ids", None)
+        position_ids_flat = None
+        if position_ids_nested is not None:
+            pos_vals = position_ids_nested.values() if hasattr(position_ids_nested, "values") else position_ids_nested
+            if pos_vals.dim() > 1:
+                pos_vals = pos_vals[0]
+            position_ids_flat = pos_vals.reshape(-1)
+
+        # Several draft losses reuse the base RL rollout's group-relative advantage --
+        # vgrpo inside the loss value, the adv_weight_beta / adv_anchor_lambda knobs to
+        # reshape the per-row weight and the anchor allocation. Pack the per-token
+        # advantage (aligned to the full pre-SP-slice sequence) when the configured loss
+        # needs it. The behavior log-prob recompute (``compute_old_logp``) only needs
+        # -CE, so advantages are not required on that forward-only pass.
+        from verl.models.transformers.dflash import (
+            dflash_needs_advantages,
+            dflash_needs_entropy,
+            dflash_needs_spec_accept,
+        )
+
+        compute_old_logp = getattr(self, "_dflash_compute_old_logp", False)
+        dflash_cfg = getattr(self.module, "_dflash_cfg", None)
+        is_vgrpo = dflash_cfg is not None and getattr(dflash_cfg, "loss_type", "ce") == "vgrpo"
+        advantages_flat = None
+        if dflash_needs_advantages(dflash_cfg) and not compute_old_logp:
+            advantages = micro_batch.get("advantages", None)
+            if advantages is None or response_mask is None:
+                raise RuntimeError(
+                    "The configured DFlash draft loss consumes the rollout advantage but 'advantages' / "
+                    "'response_mask' are missing from the micro-batch."
+                )
+            from verl.models.transformers.dflash import build_rmpad_advantages
+
+            advantages_flat = build_rmpad_advantages(
+                advantages,
+                response_mask,
+                cu_seqlens,
+                input_ids_flat.numel(),
+                resp_sel=resp_sel,
+            )
+
+        # Tier-1 deficit allocation: pack the base-policy entropy the log-prob pass already
+        # computed (kept on the batch when entropy_deficit_bins is set).
+        entropy_flat = None
+        if dflash_needs_entropy(dflash_cfg) and not compute_old_logp:
+            entropys = micro_batch.get("entropys", None)
+            if entropys is None or response_mask is None:
+                raise RuntimeError(
+                    "The configured DFlash draft loss allocates anchors by base entropy but 'entropys' / "
+                    "'response_mask' are missing from the micro-batch. The trainer must keep entropys "
+                    "on the batch when dflash.entropy_deficit_bins is set."
+                )
+            from verl.models.transformers.dflash import build_rmpad_advantages
+
+            entropy_flat = build_rmpad_advantages(
+                entropys,
+                response_mask,
+                cu_seqlens,
+                input_ids_flat.numel(),
+                resp_sel=resp_sel,
+            )
+
+        # Idea B: pack the rollout's per-token acceptance record so the allocator can
+        # anchor where the drafter was actually rejected at serving time.
+        spec_accept_flat = None
+        if dflash_needs_spec_accept(dflash_cfg) and not compute_old_logp:
+            spec_accept_codes = micro_batch.get("spec_accept_codes", None)
+            if spec_accept_codes is None or response_mask is None:
+                raise RuntimeError(
+                    "The configured DFlash draft loss allocates anchors by the rollout acceptance "
+                    "record but 'spec_accept_codes' / 'response_mask' are missing from the "
+                    "micro-batch. The rollout engine must run the "
+                    "vllm-spec-rounds-per-request patch."
+                )
+            from verl.models.transformers.dflash import build_rmpad_advantages
+
+            # Same response-aligned scatter as advantages; the codes are small exact
+            # integers, so the float32 round trip is lossless.
+            spec_accept_flat = build_rmpad_advantages(
+                spec_accept_codes,
+                response_mask,
+                cu_seqlens,
+                input_ids_flat.numel(),
+                resp_sel=resp_sel,
+            ).to(torch.int8)
+
+        # For the update, reconstruct the sequence-aligned behavior tensor recomputed on the
+        # actor log-prob pass -- carried per-response-token like ``advantages`` -- into
+        # packed (total_nnz, block_size + 1): [:, :-1] is the behavior log-prob grid, [:, -1]
+        # is the frozen anchor mask replayed so both passes evaluate the same anchors.
+        # Absent for the first step / non-vgrpo, so the vgrpo ratio degenerates to 1.
+        old_logp_flat = None
+        anchor_mask_flat = None
+        if is_vgrpo and not compute_old_logp:
+            old_logp_padded = micro_batch.get("dflash_old_log_prob", None)
+            if old_logp_padded is not None and response_mask is not None:
+                from verl.models.transformers.dflash import build_rmpad_block_grid
+
+                packed = build_rmpad_block_grid(
+                    old_logp_padded,
+                    response_mask,
+                    cu_seqlens,
+                    input_ids_flat.numel(),
+                    resp_sel=resp_sel,
+                    response_lens=response_lens,
+                )
+                old_logp_flat = packed[:, :-1].contiguous()
+                anchor_mask_flat = packed[:, -1].contiguous()
+
+        sp_size = self.ulysses_sequence_parallel_size
+        sp_group = self.ulysses_parallel_group
+        sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
+
+        self.module._dflash_inputs = {
+            "input_ids": input_ids_flat,
+            "cu_seqlens": cu_seqlens,
+            "loss_mask": loss_mask_flat,
+            "advantages": advantages_flat,
+            "entropy": entropy_flat,
+            "spec_accept_codes": spec_accept_flat,
+            "old_logp": old_logp_flat,
+            "anchor_mask": anchor_mask_flat,
+            "anchor_seed": self._next_dflash_anchor_seed(micro_batch),
+            "return_old_logprob": compute_old_logp,
+            "position_ids": position_ids_flat,
+            "pad_size": output_args.get("pad_size", 0),
+            "sp_group": sp_group,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
+            # Progress along the run, used by the draft branch to anneal the gac /
+            # e2e_gac student temperature (loss_temperature_scheduler). global_step is
+            # threaded from the trainer as non-tensor meta; absent (e.g. RL co-train)
+            # it defaults to 0 so the schedule simply holds the initial temperature.
+            "global_step": int(tu.get_non_tensor_data(data=micro_batch, key="global_step", default=0)),
+            "total_training_steps": int(getattr(self.optimizer_config, "total_training_steps", 0) or 0),
+        }
+
+    def _maybe_compute_dflash_loss(
+        self, *, raw_output, model_output, output_args, micro_batch: TensorDict, forward_only: bool
+    ):
+        """Read the gradient-isolated DFlash draft loss attached by the model patch.
+
+        The patched base forward computes the draft loss + metrics in-line and
+        stashes them on the output; here we just normalize for gradient
+        accumulation and wrap the metrics. Returns ``None`` when DFlash is
+        disabled or produced no loss this micro-batch.
+        """
+        if forward_only or not self._dflash_train_enabled:
+            return None
+        loss = getattr(raw_output, "dflash_loss", None)
+        if loss is None:
+            return None
+        metrics = getattr(raw_output, "dflash_metrics", {}) or {}
+
+        # Normalize for gradient accumulation across local micro-batches.
+        scaled_loss = loss / self._dflash_num_micro_batches
+
+        from verl.utils.metric import AggregationType, Metric
+
+        metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        # Report the drafter's current LR alongside the other actor/dflash/* metrics
+        # (only reachable when the draft is trained). The draft optimizes on its own
+        # param group / LR schedule, distinct from the base actor LR reported as
+        # ``actor/lr``; the scheduler updates ``group["lr"]`` in place each step.
+        if self._dflash_optim_groups:
+            drafter_lr = float(self._dflash_optim_groups[0]["lr"])
+            metric_dict["actor/dflash/lr"] = Metric(value=drafter_lr, aggregation=AggregationType.MEAN)
+        return scaled_loss, metric_dict
+
+    def _set_mtp_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
+        """Stash the packed per-sample inputs the patched forward's MTP branch needs.
+
+        The MTP head consumes the full (pre-SP-slice) packed ``input_ids``, sample
+        boundaries, a packed response loss-mask and the full (m)RoPE positions; the
+        SP context lets the patch gather the sequence-sharded base hidden states.
+        """
+        input_ids_nested = micro_batch["input_ids"]
+        cu_seqlens = input_ids_nested.offsets()
+        input_ids_flat = input_ids_nested.values()
+
+        # RL co-training packs a ``(B, resp_len)`` response_mask (prompt|response
+        # split) that build_rmpad_loss_mask expands to the packed layout. The SFT
+        # warm-up trainer (MultiTurnSFTDataset) instead carries a per-token
+        # ``loss_mask`` nested tensor that is already in the packed layout (1 on the
+        # supervised assistant tokens), so use it directly when present.
+        response_mask = micro_batch.get("response_mask", None)
+        if response_mask is not None:
+            loss_mask_flat = build_rmpad_loss_mask(response_mask, cu_seqlens, input_ids_flat.numel())
+        else:
+            loss_mask_nested = micro_batch.get("loss_mask", None)
+            if loss_mask_nested is None:
+                raise RuntimeError(
+                    "MTP requires 'response_mask' (RL co-training) or 'loss_mask' (SFT warm-up) "
+                    "in the training micro-batch."
+                )
+            loss_mask_flat = (
+                (loss_mask_nested.values() if hasattr(loss_mask_nested, "values") else loss_mask_nested)
+                .reshape(-1)
+                .float()
+            )
+
+        # Full (pre-SP-slice) packed (m)RoPE positions. Keep all grid rows so the
+        # MTP attention matches the base / vLLM rotary; the MTP module strips the
+        # text row when the [text, t, h, w] layout is present.
+        position_ids_nested = micro_batch.get("position_ids", None)
+        position_ids_flat = None
+        if position_ids_nested is not None:
+            pos_vals = position_ids_nested.values() if hasattr(position_ids_nested, "values") else position_ids_nested
+            if pos_vals.dim() == 1:
+                position_ids_flat = pos_vals.reshape(-1)
+            else:
+                # (total_nnz, n_grid) or (n_grid, total_nnz) -> (n_grid, total_nnz).
+                total_nnz = input_ids_flat.numel()
+                if pos_vals.shape[-1] == total_nnz:
+                    position_ids_flat = pos_vals.reshape(-1, total_nnz)
+                else:
+                    position_ids_flat = pos_vals.reshape(total_nnz, -1).transpose(0, 1).contiguous()
+
+        sp_size = self.ulysses_sequence_parallel_size
+        sp_group = self.ulysses_parallel_group
+        sp_rank = torch.distributed.get_rank(group=sp_group) if sp_size > 1 else 0
+
+        self.module._mtp_inputs = {
+            "input_ids": input_ids_flat,
+            "cu_seqlens": cu_seqlens,
+            "loss_mask": loss_mask_flat,
+            "position_ids": position_ids_flat,
+            "pad_size": output_args.get("pad_size", 0),
+            "sp_group": sp_group,
+            "sp_size": sp_size,
+            "sp_rank": sp_rank,
+        }
+
+    def _maybe_compute_mtp_loss(
+        self, *, raw_output, model_output, output_args, micro_batch: TensorDict, forward_only: bool
+    ):
+        """Read the gradient-isolated MTP head loss attached by the model patch."""
+        if forward_only or not self._mtp_train_enabled:
+            return None
+        loss = getattr(raw_output, "mtp_loss", None)
+        if loss is None:
+            return None
+        metrics = getattr(raw_output, "mtp_metrics", {}) or {}
+        scaled_loss = loss / self._mtp_num_micro_batches
+
+        from verl.utils.metric import AggregationType, Metric
+
+        metric_dict = {f"actor/{k}": Metric(value=v, aggregation=AggregationType.MEAN) for k, v in metrics.items()}
+        return scaled_loss, metric_dict
 
     def _maybe_push_router_replay_state(self, micro_batch: TensorDict, output_args: dict) -> None:
         rr = self._router_replay

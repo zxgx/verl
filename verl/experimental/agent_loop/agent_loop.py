@@ -59,6 +59,7 @@ from verl.utils.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
 )
+from verl.utils.spec_accept import SPEC_TOKEN_NONE
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
@@ -98,6 +99,8 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
+    spec_accept_codes: Optional[Any] = None
+    """Speculative-decoding outcome per response token (see verl.utils.spec_accept)."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
     reward_score: Optional[float] = None
@@ -126,6 +129,10 @@ class AgentLoopOutput(BaseModel):
         routed_experts = output.pop("routed_experts", None)
         if routed_experts is not None:
             output["routed_experts"] = torch.tensor(routed_experts, dtype=torch.int64)
+
+        spec_accept_codes = output.pop("spec_accept_codes", None)
+        if spec_accept_codes is not None:
+            output["spec_accept_codes"] = torch.as_tensor(np.asarray(spec_accept_codes), dtype=torch.int8)
 
         # rm_scores: reward score for each token
         reward_score = output.pop("reward_score", None)
@@ -164,6 +171,8 @@ class _InternalAgentLoopOutput(AgentLoopOutput):
     """Padded attention mask."""
     response_logprobs: Optional[torch.Tensor] = None
     """Padded log probabilities for the response tokens."""
+    spec_accept_codes: Optional[torch.Tensor] = None
+    """Padded speculative-decoding outcome per response token."""
     teacher_logprobs: Optional[torch.Tensor] = None
     """Padded log probabilities from teacher model for prompt/response tokens."""
     teacher_ids: Optional[torch.Tensor] = None
@@ -545,11 +554,17 @@ class AgentLoopWorker:
         # NOTE: __do_sample__ is an internal per-sample override used by REMAX combined rollout.
         # Do not forward it to concrete agent loops, which may reject unknown kwargs.
         per_sample_do_sample = batch.non_tensor_batch.get("__do_sample__")
+        # Per-request seeds derived by the trainer when rollout.seed is set (absent
+        # otherwise, leaving generation unseeded). Popped rather than skipped, so the
+        # column is neither forwarded to agent loops nor echoed back by _postprocess.
+        per_sample_seed = batch.non_tensor_batch.pop("__request_seed__", None)
         tasks = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
             sample_sampling_params = dict(sampling_params)
+            if per_sample_seed is not None:
+                sample_sampling_params["seed"] = int(per_sample_seed[i])
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
             tasks.append(
@@ -673,6 +688,17 @@ class AgentLoopWorker:
             pad_size = self.rollout_config.response_length - len(output.response_logprobs)
             response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
 
+        spec_accept_codes = None
+        if output.spec_accept_codes is not None:
+            # Right-padded to the response width like response_logprobs. The pad value is
+            # SPEC_TOKEN_NONE, which the drafter's allocator already treats as "no serving
+            # evidence here", so padding needs no separate mask.
+            codes = torch.as_tensor(np.asarray(output.spec_accept_codes), dtype=torch.int8)
+            pad_size = self.rollout_config.response_length - codes.numel()
+            if pad_size > 0:
+                codes = torch.cat([codes, torch.full((pad_size,), SPEC_TOKEN_NONE, dtype=torch.int8)])
+            spec_accept_codes = codes[: self.rollout_config.response_length].unsqueeze(0)
+
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
         input_ids = torch.cat([prompt_output["input_ids"], response_output["input_ids"]], dim=1)
@@ -750,6 +776,7 @@ class AgentLoopWorker:
             attention_mask=attention_mask,
             response_logprobs=response_logprobs,
             routed_experts=routed_experts,
+            spec_accept_codes=spec_accept_codes,
             multi_modal_inputs=multi_modal_inputs,
             multi_modal_data=output.multi_modal_data,
             mm_processor_kwargs=output.mm_processor_kwargs,
@@ -944,6 +971,8 @@ class AgentLoopWorker:
             optional_outputs["rollout_log_probs"] = torch.cat([input.response_logprobs for input in inputs], dim=0)
         if inputs[0].routed_experts is not None:
             optional_outputs["routed_experts"] = torch.cat([input.routed_experts for input in inputs], dim=0)
+        if inputs[0].spec_accept_codes is not None:
+            optional_outputs["spec_accept_codes"] = torch.cat([input.spec_accept_codes for input in inputs], dim=0)
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:
             optional_outputs["teacher_logprobs"] = torch.cat([input.teacher_logprobs for input in inputs], dim=0)
             optional_outputs["teacher_ids"] = torch.cat([input.teacher_ids for input in inputs], dim=0)

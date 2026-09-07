@@ -34,6 +34,10 @@ from verl.experimental.fully_async_policy.message_queue import MessageQueueClien
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.protocol import DataProto
 from verl.single_controller.ray import RayResourcePool, RayWorkerGroup, ResourcePoolManager
+from verl.trainer.ppo.metric_utils import (
+    compute_spec_decode_metrics_from_engine,
+    spec_decode_rollout_enabled,
+)
 from verl.trainer.ppo.utils import need_reward_model
 from verl.utils import normalize_token_ids
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
@@ -561,6 +565,20 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
     def get_total_train_steps(self):
         return self.total_train_steps
 
+    async def _pop_spec_decode_metrics(self) -> dict:
+        """Pop and reset engine-level speculative-decoding counters into rollout metrics.
+
+        Popping clears the process-global accumulators on every rollout server, so the returned
+        ``rollout/spec_accept_*`` metrics cover only the window since the previous pop. Callers
+        drive the cadence: ``reset_staleness`` pops once per weight update (so each report maps to
+        one weight version), and ``do_validate`` pops after validation so those stats don't leak
+        into the next training window. Returns ``{}`` when spec-decode rollout is disabled.
+        """
+        if not spec_decode_rollout_enabled(self.config.actor_rollout_ref.rollout):
+            return {}
+        stats = await self.llm_server_manager.pop_spec_decode_stats()
+        return compute_spec_decode_metrics_from_engine(stats)
+
     async def reset_staleness(self):
         """
         Reset staleness samples after parameter update.
@@ -592,6 +610,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             )
             self.step_start_time = time.time()
 
+        # Reset spec-decode counters on each weight update so the reported acceptance
+        # rate/length reflect only this weight version's rollout window.
+        timing_raw.update(await self._pop_spec_decode_metrics())
+
         return timing_raw
 
     async def _start_profiling(self):
@@ -607,6 +629,14 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         timing_raw = {}
         with marked_timer("rollouter/validate_time", timing_raw, color="green"):
             val_metrics: dict = self._validate()
+        # Drain spec-decode counters accumulated during validation so they don't leak into the
+        # next training window's report (reset_staleness); surface them under a val prefix. This
+        # is a sync method (runs off the event loop), so pop_spec_decode_stats (auto_await) runs
+        # synchronously here.
+        if spec_decode_rollout_enabled(self.config.actor_rollout_ref.rollout):
+            stats = self.llm_server_manager.pop_spec_decode_stats()
+            for key, value in compute_spec_decode_metrics_from_engine(stats).items():
+                val_metrics[f"val-aux/{key}"] = value
         return timing_raw | val_metrics
 
     async def save_checkpoint(self, local_global_step_folder: str):

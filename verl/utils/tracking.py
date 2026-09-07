@@ -15,10 +15,13 @@
 A unified tracking interface that supports logging data to different backend
 """
 
+import atexit
 import dataclasses
 import json
 import logging
 import os
+import queue
+import threading
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -185,21 +188,38 @@ class Tracking:
             if backend is None or default_backend in backend:
                 logger_instance.log(data=data, step=step)
 
+    def finish(self):
+        """Gracefully flush and close all active logger backends.
+
+        wandb (and vemlp_wandb) stage step-keyed ``log`` calls and only commit the
+        pending step on the next step advance or an explicit finish; calling this at
+        the end of training commits the final step and marks each run as finished.
+
+        Idempotent and failure-isolated: each backend is finalized at most once, and
+        an error while finishing one backend never prevents the others from closing.
+        Backends without a ``finish`` method (e.g. mlflow, console) are skipped.
+        """
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+
+        # Backends whose finish() expects an explicit exit_code; the rest that expose
+        # a finish() are closed with a plain call.
+        exit_code_backends = ("wandb", "vemlp_wandb")
+        for backend, instance in self.logger.items():
+            finish_fn = getattr(instance, "finish", None)
+            if finish_fn is None:
+                continue
+            try:
+                if backend in exit_code_backends:
+                    finish_fn(exit_code=0)
+                else:
+                    finish_fn()
+            except Exception as e:
+                logger.warning("Tracking.finish: failed to finish %r logger: %s", backend, e)
+
     def __del__(self):
-        if "wandb" in self.logger:
-            self.logger["wandb"].finish(exit_code=0)
-        if "swanlab" in self.logger:
-            self.logger["swanlab"].finish()
-        if "vemlp_wandb" in self.logger:
-            self.logger["vemlp_wandb"].finish(exit_code=0)
-        if "tensorboard" in self.logger:
-            self.logger["tensorboard"].finish()
-        if "clearml" in self.logger:
-            self.logger["clearml"].finish()
-        if "trackio" in self.logger:
-            self.logger["trackio"].finish()
-        if "file" in self.logger:
-            self.logger["file"].finish()
+        self.finish()
 
 
 class ClearMLLogger:
@@ -401,79 +421,128 @@ class ValidationGenerationsLogger:
     project_name: str = None
     experiment_name: str = None
 
-    def log(self, loggers, samples, step):
+    #: Per-sample field names for the default (input, output, score) triple. Callers can pass a
+    #: longer ``column_names`` (e.g. adding a special-token text view) as long as each entry in
+    #: ``samples`` has the matching arity.
+    DEFAULT_COLUMN_NAMES = ("input", "output", "score")
+
+    def log(self, loggers, samples, step, log_key="val/generations", wandb_use_step=True, column_names=None):
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+        column_names = tuple(column_names)
         if "wandb" in loggers:
-            self.log_generations_to_wandb(samples, step)
+            self.log_generations_to_wandb(
+                samples, step, log_key=log_key, wandb_use_step=wandb_use_step, column_names=column_names
+            )
         if "swanlab" in loggers:
-            self.log_generations_to_swanlab(samples, step)
+            self.log_generations_to_swanlab(samples, step, log_key=log_key, column_names=column_names)
         if "mlflow" in loggers:
-            self.log_generations_to_mlflow(samples, step)
+            self.log_generations_to_mlflow(samples, step, log_key=log_key, column_names=column_names)
         if "trackio" in loggers:
-            self.log_generations_to_trackio(samples, step)
+            self.log_generations_to_trackio(samples, step, log_key=log_key, column_names=column_names)
 
         if "clearml" in loggers:
-            self.log_generations_to_clearml(samples, step)
+            self.log_generations_to_clearml(samples, step, log_key=log_key, column_names=column_names)
         if "tensorboard" in loggers:
-            self.log_generations_to_tensorboard(samples, step)
+            self.log_generations_to_tensorboard(samples, step, log_key=log_key, column_names=column_names)
 
         if "vemlp_wandb" in loggers:
-            self.log_generations_to_vemlp_wandb(samples, step)
+            self.log_generations_to_vemlp_wandb(
+                samples, step, log_key=log_key, wandb_use_step=wandb_use_step, column_names=column_names
+            )
 
-    def log_generations_to_vemlp_wandb(self, samples, step):
+    def log_generations_to_vemlp_wandb(
+        self, samples, step, log_key="val/generations", wandb_use_step=True, column_names=None
+    ):
         from volcengine_ml_platform import wandb as vemlp_wandb
 
-        self._log_generations_to_wandb(samples, step, vemlp_wandb)
-
-    def log_generations_to_wandb(self, samples, step):
-        import wandb
-
-        self._log_generations_to_wandb(samples, step, wandb)
-
-    def _log_generations_to_wandb(self, samples, step, wandb):
-        """Log samples to wandb as a table"""
-
-        # Create column names for all samples
-        columns = ["step"] + sum(
-            [[f"input_{i + 1}", f"output_{i + 1}", f"score_{i + 1}"] for i in range(len(samples))], []
+        self._log_generations_to_wandb(
+            samples, step, vemlp_wandb, log_key=log_key, wandb_use_step=wandb_use_step, column_names=column_names
         )
 
-        if not hasattr(self, "validation_table"):
-            # Initialize the table on first call
-            self.validation_table = wandb.Table(columns=columns)
+    def log_generations_to_wandb(self, samples, step, log_key="val/generations", wandb_use_step=True, column_names=None):
+        import wandb
 
-        # Create a new table with same columns and existing data
-        # Workaround for https://github.com/wandb/wandb/issues/2981#issuecomment-1997445737
-        new_table = wandb.Table(columns=columns, data=self.validation_table.data)
+        self._log_generations_to_wandb(
+            samples, step, wandb, log_key=log_key, wandb_use_step=wandb_use_step, column_names=column_names
+        )
 
-        # Add new row with all data
-        row_data = []
-        row_data.append(step)
+    def _log_generations_to_wandb(
+        self, samples, step, wandb, log_key="val/generations", wandb_use_step=True, column_names=None
+    ):
+        """Log samples to wandb as a single growing table.
+
+        A single table per ``log_key`` accumulates one wide row per step: the row holds all N
+        generations for that step flattened side-by-side (``input_i``/``output_i``/... columns).
+        Because a logged ``wandb.Table`` cannot be mutated, the table is re-created each step from
+        the previously logged rows plus the new row and re-logged under the same key
+        (workaround for https://github.com/wandb/wandb/issues/2981). Logging the full accumulated
+        table under one key is what makes every step remain visible in the wandb UI.
+
+        ``wandb_use_step`` should be ``False`` for asynchronous logging. A background logging
+        thread may lag behind the main training loop, so it cannot pass a monotonically
+        increasing ``step``. Crucially, it must also avoid a plain stepless ``wandb.log`` (which
+        with the default ``commit=True`` auto-increments the run's internal step): verl logs all
+        of its metrics and validation generations with an explicit ``step=``, so bumping the
+        shared step counter from here would push it ahead of the training step and cause those
+        explicit-step logs (e.g. ``val/generations``) to be dropped as non-monotonic.
+
+        Instead the async path logs with ``commit=False``, which merges the table into the
+        current step's pending row without advancing the step counter. The true training step is
+        still recorded in the ``step`` column of every row.
+        """
+
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+
+        # Column layout: one "step" column, then the per-generation fields for each of the N
+        # samples, flattened side-by-side (e.g. input_1, output_1, ..., input_N, output_N, ...).
+        columns = ["step"] + [f"{name}_{i + 1}" for i in range(len(samples)) for name in column_names]
+
+        # Tables are cached per ``log_key`` so independent generation streams (e.g. validation
+        # and training rollout trajectories) accumulate separately and do not clobber each other.
+        if not hasattr(self, "_wandb_tables"):
+            self._wandb_tables = {}
+        prev_table = self._wandb_tables.get(log_key)
+        # Only reuse prior rows when the column layout matches (the number of samples per step
+        # can change, e.g. a smaller final batch); otherwise start a fresh table.
+        prev_data = prev_table.data if (prev_table is not None and prev_table.columns == columns) else []
+
+        # Re-create the table from prior rows + this step's row (logged Tables are immutable).
+        new_table = wandb.Table(columns=columns, data=prev_data)
+        row_data = [step]
         for sample in samples:
             row_data.extend(sample)
-
         new_table.add_data(*row_data)
 
-        # Update reference and log
         if wandb.run is not None:
-            wandb.log({"val/generations": new_table}, step=step)
-        self.validation_table = new_table
+            if wandb_use_step:
+                wandb.log({log_key: new_table}, step=step)
+            else:
+                # Async path: merge into the current step without advancing the shared step
+                # counter, so verl's explicit-step logs (metrics, val/generations) are not dropped.
+                wandb.log({log_key: new_table}, commit=False)
+        self._wandb_tables[log_key] = new_table
 
-    def log_generations_to_swanlab(self, samples, step):
+    def log_generations_to_swanlab(self, samples, step, log_key="val/generations", column_names=None):
         """Log samples to swanlab as text"""
         import swanlab
+
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
 
         swanlab_table = swanlab.echarts.Table()
 
         # Create column names
-        headers = ["step", "input", "output", "score"]
+        headers = ["step", *column_names]
 
         swanlab_row_list = [[step, *sample] for sample in samples]
         swanlab_table.add(headers=headers, rows=swanlab_row_list)
 
         # Log to swanlab
-        swanlab.log({"val/generations": swanlab_table}, step=step)
+        swanlab.log({log_key: swanlab_table}, step=step)
 
-    def log_generations_to_mlflow(self, samples, step):
+    def log_generations_to_mlflow(self, samples, step, log_key="val/generations", column_names=None):
         """Log validation generation to mlflow as artifacts"""
         # https://mlflow.org/docs/latest/api_reference/python_api/mlflow.html?highlight=log_artifact#mlflow.log_artifact
 
@@ -481,12 +550,16 @@ class ValidationGenerationsLogger:
 
         import mlflow
 
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+
+        file_prefix = log_key.replace("/", "_")
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
-                validation_gen_step_file = Path(tmp_dir, f"val_step{step}.json")
+                validation_gen_step_file = Path(tmp_dir, f"{file_prefix}_step{step}.json")
                 row_data = []
                 for sample in samples:
-                    data = {"input": sample[0], "output": sample[1], "score": sample[2]}
+                    data = dict(zip(column_names, sample, strict=False))
                     row_data.append(data)
                 with open(validation_gen_step_file, "w") as file:
                     json.dump(row_data, file)
@@ -494,16 +567,22 @@ class ValidationGenerationsLogger:
         except Exception as e:
             print(f"WARNING: save validation generation file to mlflow failed with error {e}")
 
-    def log_generations_to_trackio(self, samples, step):
+    def log_generations_to_trackio(self, samples, step, log_key="val/generations", column_names=None):
         """Log validation generations to trackio as traces."""
         import trackio
 
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+
         traces = []
         for sample_index, sample in enumerate(samples):
-            if len(sample) >= 3:
-                input_text, output_text, score = sample[0], sample[1], sample[2]
-            else:
-                input_text, output_text, score = sample, "", None
+            fields = dict(zip(column_names, sample, strict=False))
+            input_text = fields.get("input", sample[0] if len(sample) else "")
+            output_text = fields.get("output", sample[1] if len(sample) > 1 else "")
+            score = fields.get("score", sample[2] if len(sample) > 2 else None)
+
+            # Surface any extra fields (e.g. special-token text) as trace metadata.
+            extra_metadata = {k: v for k, v in fields.items() if k not in ("input", "output", "score")}
 
             traces.append(
                 trackio.Trace(
@@ -512,45 +591,41 @@ class ValidationGenerationsLogger:
                         {"role": "assistant", "content": str(output_text)},
                     ],
                     metadata={
-                        "source": "validation_generations",
+                        "source": log_key,
                         "sample_index": sample_index,
                         "score": score,
+                        **extra_metadata,
                     },
                 )
             )
 
         if traces:
-            trackio.log({"val/generations": traces}, step=step)
+            trackio.log({log_key: traces}, step=step)
 
-    def log_generations_to_clearml(self, samples, step):
+    def log_generations_to_clearml(self, samples, step, log_key="val/generations", column_names=None):
         """Log validation generation to clearml as table"""
 
         import clearml
         import pandas as pd
 
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+
         task: clearml.Task | None = clearml.Task.current_task()
         if task is None:
             return
 
-        table = [
-            {
-                "step": step,
-                "input": sample[0],
-                "output": sample[1],
-                "score": sample[2],
-            }
-            for sample in samples
-        ]
+        table = [{"step": step, **dict(zip(column_names, sample, strict=False))} for sample in samples]
 
         logger = task.get_logger()
         logger.report_table(
-            series="Validation generations",
-            title="Validation",
+            series=log_key,
+            title=log_key,
             table_plot=pd.DataFrame.from_records(table),
             iteration=step,
         )
 
-    def log_generations_to_tensorboard(self, samples, step):
+    def log_generations_to_tensorboard(self, samples, step, log_key="val/generations", column_names=None):
         """Log samples to tensorboard as text"""
         # Initialize tensorboard writer if not exists
         if not hasattr(self, "writer"):
@@ -566,19 +641,18 @@ class ValidationGenerationsLogger:
             os.makedirs(tensorboard_dir, exist_ok=True)
             self.writer = SummaryWriter(log_dir=tensorboard_dir)
 
+        if column_names is None:
+            column_names = self.DEFAULT_COLUMN_NAMES
+
         # Format the samples data into readable text
         text_content = f"**Generation Results - Step {step}**\n\n"
 
         for i, sample in enumerate(samples):
             text_content += f"### Sample {i + 1}\n"
 
-            # Assuming sample contains [input, output, score]
-            if len(sample) >= 3:
-                input_text, output_text, score = sample[0], sample[1], sample[2]
-
-                text_content += f"**Input:** {input_text}\n\n"
-                text_content += f"**Output:** {output_text}\n\n"
-                text_content += f"**Score:** {score}\n\n"
+            if len(sample) >= len(column_names):
+                for name, value in zip(column_names, sample, strict=False):
+                    text_content += f"**{name.capitalize()}:** {value}\n\n"
             else:
                 # Handle cases where sample format might be different
                 text_content += f"**Data:** {sample}\n\n"
@@ -586,6 +660,107 @@ class ValidationGenerationsLogger:
             text_content += "---\n\n"
 
         # Log to tensorboard as text
-        self.writer.add_text("val/generations", text_content, step)
+        self.writer.add_text(log_key, text_content, step)
         # Flush to ensure data is written
         self.writer.flush()
+
+
+# Sentinel enqueued to tell the background worker to stop after draining the queue.
+_ASYNC_LOGGER_STOP = object()
+
+
+class AsyncGenerationsLogger:
+    """Log generation/rollout samples from a background daemon thread.
+
+    Uploading rollout trajectories (building a wandb ``Table`` and shipping it to the
+    tracking backend) can take a non-trivial amount of time. Doing it inline on the main
+    training loop directly increases the measured step time. This wrapper offloads the work
+    to a single daemon thread: the main process only pays for a cheap, non-blocking
+    ``queue.put`` and continues training while the upload happens in the background.
+
+    Graceful shutdown:
+      - The worker thread is a daemon, so it never blocks interpreter exit.
+      - :meth:`finish` (also registered via ``atexit``) enqueues a sentinel and joins the
+        worker, so any samples queued before a normal or exception-driven exit are still
+        flushed to the backend (best-effort, bounded by ``join_timeout``).
+      - Backend errors in the worker are logged and swallowed so that a flaky upload can
+        never crash training.
+    """
+
+    def __init__(
+        self,
+        loggers,
+        project_name: str = None,
+        experiment_name: str = None,
+        log_key: str = "train/rollout_generations",
+        join_timeout: float = 60.0,
+        column_names=None,
+    ):
+        self._loggers = list(loggers) if loggers is not None else []
+        self._log_key = log_key
+        self._join_timeout = join_timeout
+        self._column_names = tuple(column_names) if column_names is not None else None
+        self._generations_logger = ValidationGenerationsLogger(
+            project_name=project_name,
+            experiment_name=experiment_name,
+        )
+        self._queue: queue.Queue = queue.Queue()
+        self._closed = False
+        self._lock = threading.Lock()
+        self._worker = threading.Thread(
+            target=self._run,
+            name="async-generations-logger",
+            daemon=True,
+        )
+        self._worker.start()
+        atexit.register(self.finish)
+
+    def log(self, samples, step):
+        """Enqueue a batch of samples for background logging (non-blocking)."""
+        if self._closed:
+            logger.warning("AsyncGenerationsLogger.log called after finish(); dropping samples for step %s", step)
+            return
+        self._queue.put((samples, step))
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            try:
+                if item is _ASYNC_LOGGER_STOP:
+                    return
+                samples, step = item
+                # Async logging can lag behind the main loop, so let wandb attach the table
+                # to the current step (wandb_use_step=False) to avoid dropping late data.
+                self._generations_logger.log(
+                    self._loggers,
+                    samples,
+                    step,
+                    log_key=self._log_key,
+                    wandb_use_step=False,
+                    column_names=self._column_names,
+                )
+            except Exception as e:
+                logger.warning("AsyncGenerationsLogger: failed to log generations: %s", e)
+            finally:
+                self._queue.task_done()
+
+    def finish(self):
+        """Flush queued samples and stop the worker thread. Idempotent and best-effort."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._queue.put(_ASYNC_LOGGER_STOP)
+        self._worker.join(timeout=self._join_timeout)
+        if self._worker.is_alive():
+            logger.warning(
+                "AsyncGenerationsLogger: worker still running after %.1fs; %d item(s) may not be flushed",
+                self._join_timeout,
+                self._queue.qsize(),
+            )
+
+    def __del__(self):
+        try:
+            self.finish()
+        except Exception:
+            pass

@@ -38,6 +38,7 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_resource_name, get_visible_devices_keyword, is_torch_npu_available
 from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
 from verl.utils.profiler import DistProfiler, build_vllm_profiler_args
+from verl.utils.spec_accept import expand_spec_rounds
 from verl.utils.tokenizer import normalize_token_ids
 from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -79,6 +80,65 @@ else:
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+class _SpecDecodeStatAccumulator:
+    """Process-global accumulator for vLLM engine-level speculative-decoding stats.
+
+    vLLM v1 only exposes spec-decode stats engine-wide (``SchedulerStats.spec_decoding_stats``),
+    delivered to stat loggers once per engine step (not per request). We sum the three scalar
+    counters here so the rollout server can report them to the trainer between weight syncs.
+    """
+
+    def __init__(self):
+        self.num_drafts = 0
+        self.num_draft_tokens = 0
+        self.num_accepted_tokens = 0
+
+    def add(self, stats) -> None:
+        self.num_drafts += int(stats.num_drafts)
+        self.num_draft_tokens += int(stats.num_draft_tokens)
+        self.num_accepted_tokens += int(stats.num_accepted_tokens)
+
+    def pop(self) -> dict[str, int]:
+        out = {
+            "num_drafts": self.num_drafts,
+            "num_draft_tokens": self.num_draft_tokens,
+            "num_accepted_tokens": self.num_accepted_tokens,
+        }
+        self.num_drafts = self.num_draft_tokens = self.num_accepted_tokens = 0
+        return out
+
+
+# One accumulator per server process; the custom stat logger (which runs in the AsyncLLM
+# front-end, i.e. this same process) writes into it once per engine step.
+_SPEC_DECODE_ACCUMULATOR = _SpecDecodeStatAccumulator()
+
+
+def _build_spec_decode_stat_logger():
+    """Return a vLLM ``StatLoggerBase`` subclass that accumulates spec-decode stats.
+
+    Registered via ``AsyncLLM.from_vllm_config(stat_loggers=...)``. ``record()`` is called once
+    per engine step in the front-end process and only does a few integer adds, so its overhead is
+    negligible. Registering any custom logger forces vLLM's stat collection on
+    (``log_stats = log_stats or has_custom_loggers``), so this works even with
+    ``disable_log_stats=True``.
+    """
+    from vllm.v1.metrics.loggers import StatLoggerBase
+
+    class _SpecDecodeStatLogger(StatLoggerBase):
+        def __init__(self, vllm_config, engine_index: int = 0):
+            self.engine_index = engine_index
+
+        def record(self, scheduler_stats=None, iteration_stats=None, *args, **kwargs):
+            stats = getattr(scheduler_stats, "spec_decoding_stats", None) if scheduler_stats is not None else None
+            if stats is not None:
+                _SPEC_DECODE_ACCUMULATOR.add(stats)
+
+        def log_engine_initialized(self):
+            pass
+
+    return _SpecDecodeStatLogger
 
 
 class vLLMHttpServer:
@@ -294,12 +354,32 @@ class vLLMHttpServer:
                     served_model_name = served_model_name.split("/")[-1]
                 args["served_model_name"] = served_model_name
 
-        if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+        mtp_rollout = self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout
+        dflash = getattr(self.config, "dflash", None)
+        dflash_rollout = dflash is not None and dflash.enable and dflash.enable_rollout
+
+        if mtp_rollout and dflash_rollout:
+            raise ValueError("Cannot enable both MTP and DFlash speculative decoding in the rollout simultaneously.")
+
+        if mtp_rollout:
             speculative_config = {
                 "method": self.config.mtp.method,
                 "num_speculative_tokens": self.config.mtp.num_speculative_tokens,
             }
             args["speculative_config"] = speculative_config
+
+        if dflash_rollout:
+            num_spec = dflash.num_speculative_tokens
+            if num_spec is None:
+                num_spec = dflash.block_size - 1
+            if dflash.draft_model_path is None:
+                raise ValueError("dflash.enable_rollout=True requires dflash.draft_model_path to be set.")
+            args["speculative_config"] = {
+                "method": dflash.method,
+                "model": dflash.draft_model_path,
+                "num_speculative_tokens": num_spec,
+                "draft_sample_method": dflash.draft_sample_method,
+            }
 
         if self.config.data_parallel_size > 1:
             assert self.gpus_per_node % self.config.tensor_model_parallel_size == 0, (
@@ -394,6 +474,12 @@ class vLLMHttpServer:
             kwargs["enable_log_requests"] = engine_args.enable_log_requests
         if "disable_log_stats" in fn_args:
             kwargs["disable_log_stats"] = engine_args.disable_log_stats
+
+        # Register the engine-level spec-decode stat logger so acceptance metrics can be
+        # reported on vLLM builds that don't expose per-request spec stats. Registering it
+        # forces vLLM stat collection on, so it works regardless of disable_log_stats.
+        if "stat_loggers" in fn_args and self._spec_decode_rollout_enabled():
+            kwargs["stat_loggers"] = [_build_spec_decode_stat_logger()]
 
         engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
 
@@ -584,18 +670,54 @@ class vLLMHttpServer:
         if hasattr(final_res.outputs[0], "num_preempted"):
             num_preempted = final_res.outputs[0].num_preempted
 
-        # Re-key backend spec-decoding stats to the rollout-common names.
-        if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            if final_res.metrics is None or final_res.metrics.request_spec_decode_stats is None:
-                raise RuntimeError("vLLM MTP rollout requires request_spec_decode_stats; set disable_log_stats=False.")
-            spec_decode_stats = final_res.metrics.request_spec_decode_stats
-            extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-            extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-            extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+        # Re-key backend spec-decoding stats to the rollout-common names, but only
+        # when the vLLM build exposes them per-request. vLLM v1 (>= ~0.20) tracks
+        # spec-decode stats engine-wide (SchedulerStats.spec_decoding_stats) and does
+        # NOT attach a per-request RequestOutput.metrics.request_spec_decode_stats, so
+        # on those builds we skip these keys rather than crash; rollout/spec_accept_*
+        # then simply isn't reported (use the engine-level stat logger / Prometheus).
+        mtp_rollout = self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout
+        dflash = getattr(self.config, "dflash", None)
+        dflash_rollout = dflash is not None and dflash.enable and dflash.enable_rollout
+        spec_accept_codes = None
+        if mtp_rollout or dflash_rollout:
+            # Per-token record of which proposals the target model accepted, from the
+            # vllm-spec-rounds-per-request patch. Unlike the counters below it survives
+            # into training, where the drafter's allocator uses it to target the
+            # positions that actually cost acceptance length at serving time.
+            spec_rounds = getattr(final_res.outputs[0], "spec_rounds", None)
+            if spec_rounds:
+                spec_accept_codes = expand_spec_rounds(spec_rounds, len(token_ids))
+            elif not getattr(self, "_spec_rounds_warned", False):
+                self._spec_rounds_warned = True
+                logger.warning(
+                    "Speculative-decoding rollout is enabled but this vLLM build does not expose "
+                    "per-request rounds (CompletionOutput.spec_rounds); serving-acceptance "
+                    "features will be inactive. Apply "
+                    "examples/rl_spec/patches/vllm-spec-rounds-per-request.patch."
+                )
+            spec_decode_stats = (
+                getattr(final_res.metrics, "request_spec_decode_stats", None)
+                if final_res.metrics is not None
+                else None
+            )
+            if spec_decode_stats is not None:
+                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
+                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
+                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+            elif not getattr(self, "_spec_decode_stats_warned", False):
+                self._spec_decode_stats_warned = True
+                logger.warning(
+                    "Speculative-decoding rollout is enabled but this vLLM build does not expose "
+                    "per-request spec-decode stats (RequestOutput.metrics.request_spec_decode_stats); "
+                    "rollout/spec_accept_* will not be reported. vLLM tracks these engine-wide only "
+                    "(SchedulerStats.spec_decoding_stats)."
+                )
         return TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,
+            spec_accept_codes=spec_accept_codes,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,
@@ -677,6 +799,23 @@ class vLLMHttpServer:
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
+
+    def _spec_decode_rollout_enabled(self) -> bool:
+        """Whether MTP or DFlash speculative decoding is enabled for the rollout."""
+        mtp = self.config.mtp
+        if mtp is not None and mtp.enable and mtp.enable_rollout:
+            return True
+        dflash = getattr(self.config, "dflash", None)
+        return dflash is not None and dflash.enable and dflash.enable_rollout
+
+    async def pop_spec_decode_stats(self) -> dict[str, int]:
+        """Return and reset accumulated engine-level speculative-decoding counters.
+
+        Populated once per engine step by the custom stat logger when spec-decoding rollout is
+        enabled; returns zeros otherwise. The trainer turns the deltas into
+        rollout/spec_accept_rate and rollout/spec_accept_length.
+        """
+        return _SPEC_DECODE_ACCUMULATOR.pop()
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()

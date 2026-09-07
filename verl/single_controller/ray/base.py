@@ -90,15 +90,39 @@ def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[Placement
 def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple[str, str]:
     addr = ray.util.get_node_ip_address().strip("[]")
 
+    # The port has to be free on the family the rendezvous store will actually serve. torch's
+    # TCPStore binds the dual-stack wildcard and falls back to 0.0.0.0 only if that fails, so
+    # on an IPv6 cluster a usable port must be free on *both* families. A bare socket.socket()
+    # is AF_INET and answers a different question: ports come from the ephemeral range, which
+    # is also where the kernel draws local ports for outbound connections, so an IPv4-clean
+    # port is regularly already held by an IPv6 socket. The store then degrades to IPv4
+    # silently, every peer dialling the IPv6 MASTER_ADDR is refused, and all ranks sit in
+    # rendezvous behind an unbounded client retry -- no error, and no timeout worth waiting on.
+    #
+    # Kept local rather than hoisted to a module-level helper: ray resolves a remote function's
+    # module globals by name on the worker, and workers that imported this module before an
+    # in-place update would fail on the new name instead of picking up the fix.
+    def probe_socket() -> socket.socket:
+        if ":" not in addr:
+            return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            # A kernel that forces v6only cannot serve both families anyway, and a v6
+            # reservation is still closer to what the store needs than an AF_INET one.
+            pass
+        return s
+
     if master_port_range is None:
-        with socket.socket() as s:
+        with probe_socket() as s:
             s.bind(("", 0))
             port = s.getsockname()[1]
     else:
         port = master_port_range[0]
         while port < master_port_range[1]:
             try:
-                with socket.socket() as s:
+                with probe_socket() as s:
                     s.bind(("", port))
                     break
             except OSError:

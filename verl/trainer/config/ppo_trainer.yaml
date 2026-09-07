@@ -133,6 +133,11 @@ trainer:
   # Number of generations to log during validation
   log_val_generations: 0
 
+  # Number of training rollout trajectories to log to the tracking backend (e.g. wandb) each
+  # step. 0 disables it. Uploading is done asynchronously on a background daemon thread so it
+  # does not increase step time.
+  log_rollout_generations: 0
+
   # Directory for logging rollout data; no dump if null
   rollout_data_dir: null
 

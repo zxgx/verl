@@ -22,6 +22,7 @@ from typing import Any, Callable, ContextManager, Generator, Optional
 import torch
 from tensordict import TensorDict
 
+from verl.utils import perf_profiler
 from verl.utils.device import get_device_name
 from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 
@@ -95,6 +96,21 @@ class BaseEngine:
         """
         raise NotImplementedError
 
+    def set_lr_scheduler_total_steps(self, total_training_steps: int):
+        """Rebuild the LR scheduler for a new total training-step horizon.
+
+        Intended to be called once the exact training horizon is known and BEFORE any
+        optimizer step has been taken. This is needed in fully-async mode, where the
+        dataloader-aware horizon (which accounts for dataset length and the epoch cap)
+        is only available after the rollouter builds its dataloader -- i.e. after the
+        scheduler was already constructed. No-op when the engine has no optimizer
+        (e.g. inference / reference engines).
+
+        Args:
+            total_training_steps (int): The confirmed number of optimizer update steps.
+        """
+        raise NotImplementedError
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         """
         Perform a forward pass and optionally a backward pass on a batch of data.
@@ -122,12 +138,23 @@ class BaseEngine:
         """
         maybe_fix_3d_position_ids(data)
 
-        self.optimizer_zero_grad()
-        outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
-        grad_norm = self.optimizer_step()
+        with perf_profiler.record(perf_profiler.STEP_TOTAL, align=True):
+            self.optimizer_zero_grad()
+            outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
+            with perf_profiler.record(perf_profiler.STEP_OPTIMIZER, align=True):
+                grad_norm = self.optimizer_step()
         if self.is_mp_src_rank_with_outputs():
             assert "grad_norm" not in outputs["metrics"]
             outputs["metrics"]["grad_norm"] = grad_norm
+            # Engines with grad-spike step skipping expose whether this step's
+            # update was dropped (1.0 = skipped); attribute absent = engine
+            # doesn't support it.
+            skipped = getattr(self, "grad_step_skipped", None)
+            if skipped is not None:
+                outputs["metrics"]["grad_step_skipped"] = float(skipped)
+            # Co-trained auxiliary submodules (DFlash draft / MTP head) are clipped under
+            # their own norm, reported separately so ``grad_norm`` above stays the policy's.
+            outputs["metrics"].update(getattr(self, "aux_grad_norms", None) or {})
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:

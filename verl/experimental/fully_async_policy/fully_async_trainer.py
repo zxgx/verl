@@ -253,20 +253,116 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         await self._setup_checkpoint_manager()
         await self._setup_hybrid_checkpoint_manager()
 
-    def set_total_train_steps(self, total_training_steps):
+    def _compute_total_training_steps(self):
+        """Derive the training horizon (in *param-version* steps) from static config.
+
+        Mirrors ``FullyAsyncRollouter.set_max_required_samples`` so the LR scheduler
+        can be built with a valid horizon *before* the workers capture their config.
+        Without this, cosine schedulers (the veomni default) are built with
+        ``total_training_steps=-1`` and collapse the learning rate to 0.
+
+        The returned value counts *param-version* steps (the progress-bar unit, one per
+        ``trigger_parameter_sync_step`` optimizer updates). The LR scheduler steps once
+        per optimizer update, so ``_apply_total_train_steps`` scales this up via
+        ``_lr_scheduler_horizon`` before it reaches the optimizer config; otherwise the
+        cosine decay collapses the LR to 0 at ``1 / trigger_parameter_sync_step`` of the
+        run.
+
+        Note: this uses the uncapped ``rollout.total_rollout_steps`` and does not know
+        the dataloader length (owned by the rollouter), so it can slightly overestimate
+        when the run is dataset-limited. That only makes cosine decay gentler, never
+        zero. The exact value is reconciled later in ``set_total_train_steps``.
+
+        Returns:
+            int if it can be determined from config, else None.
+        """
+        override = self.config.trainer.get("total_training_steps", None)
+        if override is not None and override > 0:
+            return int(override)
+
+        total_rollout_steps = self.config.rollout.get("total_rollout_steps", None)
+        denom = self.required_samples * self.trigger_parameter_sync_step
+        if not total_rollout_steps or total_rollout_steps <= 0 or denom <= 0:
+            return None
+        return max(1, int(total_rollout_steps / denom))
+
+    def _lr_scheduler_horizon(self, total_training_steps):
+        """Convert a param-version horizon into LR-scheduler (optimizer-step) units.
+
+        ``total_training_steps`` counts param-version steps (the progress-bar unit).
+        The LR scheduler is stepped once per optimizer update (one ``update_actor``
+        call), and there are ``trigger_parameter_sync_step`` such updates per param
+        version. So the scheduler horizon is ``total_training_steps *
+        trigger_parameter_sync_step``.
+        """
+        return int(total_training_steps) * max(1, int(self.trigger_parameter_sync_step))
+
+    def _apply_total_train_steps(self, total_training_steps):
+        """Store the param-version horizon and inject the LR horizon into optim configs.
+
+        ``total_training_steps`` is the param-version count used for the progress bar.
+        The value injected into ``optim.total_training_steps`` is the LR-scheduler
+        horizon (optimizer-step units), which is ``trigger_parameter_sync_step`` times
+        larger. See ``_lr_scheduler_horizon``.
+        """
         self.total_train_steps = total_training_steps
+        lr_scheduler_steps = self._lr_scheduler_horizon(total_training_steps)
 
         try:
             OmegaConf.set_struct(self.config, True)
             with open_dict(self.config):
                 if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
-                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
+                    self.config.actor_rollout_ref.actor.optim.total_training_steps = lr_scheduler_steps
                 if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = total_training_steps
+                    self.config.critic.optim.total_training_steps = lr_scheduler_steps
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
+    def set_total_train_steps(self, total_training_steps):
+        """Apply the exact (dataloader-aware) training horizon from the rollouter.
+
+        ``init_workers()`` pre-builds the LR scheduler with a config-derived estimate so
+        it is never degenerate. The rollouter, however, knows the exact horizon because it
+        owns the dataloader (``min(rollout.total_rollout_steps, len(train_dataloader) *
+        total_epochs)`` divided by ``required_samples * trigger_parameter_sync_step``).
+        Here we apply that exact value by rebuilding the LR scheduler on the actor/critic
+        workers. This RPC runs before checkpoint load / weight sync / the training loop, so
+        no optimizer step has occurred yet and the rebuild is safe.
+        """
+        previous = self.total_train_steps
+        self._apply_total_train_steps(total_training_steps)
+
+        if previous is None or previous != total_training_steps:
+            self._rebuild_worker_lr_schedulers(self._lr_scheduler_horizon(total_training_steps))
+            if previous is not None:
+                print(
+                    f"[FullyAsyncTrainer] Rebuilt LR scheduler horizon from pre-computed "
+                    f"{previous} to exact {total_training_steps} param-version steps (dataloader/epoch-capped)."
+                )
+            else:
+                print(
+                    f"[FullyAsyncTrainer] Built LR scheduler horizon with exact {total_training_steps} "
+                    f"param-version steps."
+                )
+
         self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
+
+    def _rebuild_worker_lr_schedulers(self, lr_scheduler_steps):
+        """Rebuild the LR scheduler on the training workers.
+
+        ``lr_scheduler_steps`` is the horizon in optimizer-step units (already scaled by
+        ``trigger_parameter_sync_step`` via ``_lr_scheduler_horizon``), matching the cadence
+        at which the workers step the scheduler (once per ``update_actor`` call).
+        """
+        try:
+            self.actor_wg.set_total_training_steps(lr_scheduler_steps)
+            if self.use_critic:
+                self.critic_wg.set_total_training_steps(lr_scheduler_steps)
+        except Exception as e:
+            print(
+                f"[FullyAsyncTrainer] Warning: failed to rebuild LR scheduler with "
+                f"total_training_steps={lr_scheduler_steps}: {e}"
+            )
 
     def get_actor_wg(self):
         """Get actor worker group"""
@@ -369,6 +465,23 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         2. Worker groups for each role (actor, critic, etc.)
         """
         self._init_resource_pools()
+        # Confirm the training horizon and inject it into the actor/critic optim configs
+        # BEFORE the workers capture their config, so the LR scheduler is built with a
+        # valid total_training_steps. Otherwise cosine schedules (veomni default) are
+        # built with total_training_steps=-1 and collapse the learning rate to 0.
+        precomputed_steps = self._compute_total_training_steps()
+        if precomputed_steps is not None:
+            self._apply_total_train_steps(precomputed_steps)
+            print(
+                f"[FullyAsyncTrainer] Pre-computed total_training_steps={precomputed_steps} param-version steps "
+                f"(LR scheduler horizon={self._lr_scheduler_horizon(precomputed_steps)} optimizer steps)"
+            )
+        else:
+            print(
+                "[FullyAsyncTrainer] Could not pre-compute total_training_steps from config; "
+                "the LR scheduler will use the value provided later via set_total_train_steps "
+                "(cosine schedules may be degenerate if this remains unset)."
+            )
         self._create_worker_classes()
         self._init_worker_groups()
         self._init_models()
@@ -396,18 +509,25 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
 
         # Use queue mode, no need for traditional dataloader iterator
         # Initialize to get the first batch of data
-        while True:
-            try:
-                await self.fit_step()
-            except TrainingStopException:
-                print("[FullyAsyncTrainer] Training stopped by queue termination signal")
-                break
+        try:
+            while True:
+                try:
+                    await self.fit_step()
+                except TrainingStopException:
+                    print("[FullyAsyncTrainer] Training stopped by queue termination signal")
+                    break
 
-        self.progress_bar.close()
-        if self.current_param_version % self.config.trainer.test_freq != 0 or self.local_trigger_step > 1:
-            await self._fit_update_weights()
-            await self._fit_validate()
-        self._fit_save_checkpoint(force=True)
+            self.progress_bar.close()
+            if self.current_param_version % self.config.trainer.test_freq != 0 or self.local_trigger_step > 1:
+                await self._fit_update_weights()
+                await self._fit_validate()
+            self._fit_save_checkpoint(force=True)
+        finally:
+            # Explicitly flush/close all loggers. wandb stages step-keyed logs and only
+            # commits the pending step on the next advance or an explicit finish, so
+            # without this the final step is never committed (self.logger is held by
+            # this long-lived Ray actor, so Tracking.__del__ can't be relied upon).
+            self.logger.finish()
 
     async def fit_step(self, batch_dict: dict = None):
         """

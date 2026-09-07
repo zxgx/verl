@@ -83,6 +83,25 @@ class VeOmniOptimizerConfig(OptimizerConfig):
     lr_scheduler_type: str = "constant"
     override_optimizer_config: Optional[dict] = None
 
+    # Grad-spike step skipping: skip the optimizer step (grads zeroed, LR
+    # schedule still advances) when the pre-clip global grad norm exceeds
+    # ``grad_spike_skip_factor x median(recent applied norms)``. Even a clipped
+    # spike update can collapse a from-scratch model (observed in DFlash drafter
+    # SFT: a grad-56 step at a ~6.5 median cost ~700 recovery steps -- an 8.7x
+    # ratio, so prefer a factor of ~5 over 10 for that regime). None disables.
+    grad_spike_skip_factor: Optional[float] = None
+    # Sliding window of applied-step norms the running median is taken over.
+    grad_spike_skip_window: int = 128
+    # No skipping until this many applied steps are recorded (early-training
+    # norms are legitimately large and decay fast).
+    grad_spike_skip_min_history: int = 16
+    # Escape hatch: after this many consecutive skips the elevated norm level is
+    # treated as a genuine regime shift -- the window resets, updates resume, and
+    # skipping re-arms after min_history fresh steps. Prevents the deadlock where
+    # a damaged model's legitimately-high grads are skipped forever against a
+    # frozen median (observed: 650 update-less steps at norm ~160 vs median 3.2).
+    grad_spike_skip_max_consecutive: int = 8
+
 
 @dataclass
 class FSDPOptimizerConfig(OptimizerConfig):

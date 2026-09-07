@@ -31,6 +31,7 @@ from torch.utils.data import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
+from verl.utils import perf_profiler
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint import CheckpointHandler
 from verl.utils.dataset.dataset_utils import SFTTensorCollator
@@ -45,6 +46,45 @@ from verl.workers.engine_workers import TrainingWorker
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_SFT_LOGGING_LEVEL", "WARN"))
+
+
+def _reduce_engine_metrics(metrics: dict) -> dict:
+    """Reduce engine metric values to JSON-serializable scalars.
+
+    The engine emits auxiliary-head metrics (MTP / DFlash drafter) as
+    ``verl.utils.metric.Metric`` objects, which become a list of ``Metric``
+    (one per DP rank) after ``_postprocess_output``'s DP all-gather. Collapse
+    them to floats for logging: reduce each rank's ``Metric`` over its
+    micro-batches (``aggregate``), then reduce across ranks (mean for
+    MEAN/SUM — matching the FSDP mean-over-DP gradient and ``aggregate_dp`` —
+    min/max otherwise). Unlike ``Metric.aggregate_dp`` this tolerates uneven
+    per-rank micro-batch counts (dynamic batching / drafter micro-batches that
+    contribute no supervised tokens), which would otherwise raise. Lone
+    ``Metric`` values are aggregated directly; non-``Metric`` values pass
+    through untouched.
+    """
+    import numpy as np
+
+    from verl.utils.metric import AggregationType, Metric
+
+    def _reduce_metric_list(metric_list: list[Metric]):
+        per_rank = [m.aggregate() for m in metric_list]
+        agg = metric_list[0].aggregation
+        if agg in (AggregationType.MEAN, AggregationType.SUM):
+            return float(np.mean(per_rank))
+        if agg == AggregationType.MIN:
+            return float(np.min(per_rank))
+        return float(np.max(per_rank))
+
+    reduced = {}
+    for key, val in metrics.items():
+        if isinstance(val, Metric):
+            reduced[key] = val.aggregate()
+        elif isinstance(val, list) and len(val) > 0 and isinstance(val[0], Metric):
+            reduced[key] = _reduce_metric_list(val)
+        else:
+            reduced[key] = val
+    return reduced
 
 
 class SFTTrainer:
@@ -147,6 +187,11 @@ class SFTTrainer:
         # check profile interval
         self.profiler_interval = self.config.trainer.profile_interval
         self._validate_profiler_interval()
+
+        perf_profiler.configure(
+            self.config.trainer.get("perf_profile_steps", None),
+            align=self.config.trainer.get("perf_profile_align", True),
+        )
 
     def _validate_profiler_interval(self):
         assert len(self.profiler_interval) == 2
@@ -349,6 +394,11 @@ class SFTTrainer:
             "global_batch_size": self.global_batch_size,
             "pad_mode": self.config.data.pad_mode,
             "pad_token_id": self.model_config.tokenizer.pad_token_id,
+            # Have the engine emit per-token entropy so ``sft_loss`` can log
+            # ``train/entropy``. It is never part of the SFT objective, so ask for the
+            # non-differentiable form (see ``entropy_requires_grad`` in the engine).
+            "calculate_entropy": self.config.trainer.get("calculate_entropy", False),
+            "entropy_requires_grad": False,
         }
 
         train_time = 0
@@ -376,13 +426,24 @@ class SFTTrainer:
                 # this is necessary. Otherwise, it is interpreted as NonTensorStack
                 batch_seqlens_ntd = NonTensorData(batch_seqlens)
 
-                tu.assign_non_tensor(data, update_lr_scheduler=True, global_token_num=batch_seqlens_ntd)
+                tu.assign_non_tensor(
+                    data,
+                    update_lr_scheduler=True,
+                    global_token_num=batch_seqlens_ntd,
+                    # Threaded to the DFlash draft branch so it can anneal the gac /
+                    # e2e_gac student temperature as the global step advances.
+                    global_step=global_step,
+                )
 
                 # start profile in SPMD mode
                 if global_step == self.start_profile_step:
                     self.training_client.start_profile()
                 # train for on batch
+                perf_profiler.begin_step(global_step)
                 output = self.training_client.train_batch(data=data)
+                # Collective on measured steps, so it runs on every rank -- outside the
+                # src-rank guard below -- and returns {} on the steps it does not measure.
+                perf_metrics = perf_profiler.collect()
 
                 if global_step == self.end_profile_step:
                     self.training_client.stop_profile()
@@ -390,8 +451,17 @@ class SFTTrainer:
                 if self.engine.is_mp_src_rank_with_outputs():
                     metrics = tu.get(output, "metrics")
 
+                    # Auxiliary-head losses (e.g. the MTP / DFlash drafter) are emitted
+                    # as ``Metric`` objects under ``actor/*`` keys and survive the DP
+                    # all-gather as (lists of) ``Metric``. The RL path reduces them in
+                    # ``update_actor``; the SFT trainer calls ``train_batch`` directly,
+                    # so reduce them to plain floats here before logging (otherwise
+                    # wandb fails: "Object of type Metric is not JSON serializable").
+                    metrics = _reduce_engine_metrics(metrics)
+                    metrics.update(perf_metrics)
+
                     # TODO: we can actual accumulate metrics for N steps and perform aggregate metrics
-                    for k in ["loss", "grad_norm", "lr", "mfu"]:
+                    for k in ["loss", "grad_norm", "grad_step_skipped", "lr", "mfu", "entropy"]:
                         if k in metrics.keys():
                             value = metrics.pop(k)
                             metrics[f"train/{k}"] = value
@@ -445,6 +515,34 @@ class SFTTrainer:
                     return
 
 
+def _maybe_wait_for_debugger():
+    """Optionally start a ``debugpy`` server and block until a client attaches.
+
+    Enabled by exporting ``VERL_DEBUGPY=1`` before launching. Under ``torchrun``
+    only the rank in ``VERL_DEBUGPY_RANK`` (default 0) opens the listen socket so
+    the workers don't fight over the same port. Attach from Cursor/VS Code with a
+    "Python: Remote Attach" config pointing at ``VERL_DEBUGPY_HOST``/``..._PORT``
+    (defaults ``0.0.0.0``/``5678``).
+    """
+    if os.getenv("VERL_DEBUGPY", "0").lower() not in ("1", "true", "yes"):
+        return
+
+    rank = int(os.getenv("RANK", "0"))
+    debug_rank = int(os.getenv("VERL_DEBUGPY_RANK", "0"))
+    if rank != debug_rank:
+        return
+
+    import debugpy
+
+    host = os.getenv("VERL_DEBUGPY_HOST", "0.0.0.0")
+    port = int(os.getenv("VERL_DEBUGPY_PORT", "5678"))
+    debugpy.listen((host, port))
+    print(f"[debugpy] rank {rank} waiting for debugger to attach on {host}:{port} ...", flush=True)
+    debugpy.wait_for_client()
+    print(f"[debugpy] debugger attached on rank {rank}", flush=True)
+    debugpy.breakpoint()
+
+
 def run_sft(config):
     from verl.utils.distributed import initialize_global_process_group
 
@@ -456,6 +554,8 @@ def run_sft(config):
 
 @hydra.main(config_path="config", config_name="sft_trainer_engine", version_base=None)
 def main(config):
+    # Optionally pause for a debugger to attach before any heavy initialization.
+    _maybe_wait_for_debugger()
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
     run_sft(config)

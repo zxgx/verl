@@ -21,7 +21,7 @@ import os
 from abc import ABC
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
-from typing import Optional, cast
+from typing import Callable, NamedTuple, Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -628,6 +628,109 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
     return total_norm
 
 
+def materialize_grad_norm(norm: torch.Tensor) -> torch.Tensor:
+    """Resolve a possibly-sharded grad norm into a plain local tensor.
+
+    FSDP2 returns the norm as a DTensor whose cross-rank reduction only happens on
+    ``full_tensor()``, so callers that branch on the value (non-finite / spike skips) must
+    materialize it first to stay rank-consistent.
+    """
+    return norm.full_tensor() if isinstance(norm, DTensor) else norm
+
+
+def split_params_by_aux_prefix(
+    module: nn.Module, aux_prefixes: tuple[str, ...]
+) -> tuple[list[nn.Parameter], dict[str, list[nn.Parameter]]]:
+    """Partition ``module``'s gradient-carrying params into the base model and its aux submodules.
+
+    ``aux_prefixes`` are the runtime submodule prefixes declared by the model patches in
+    ``model._aux_module_prefixes`` -- ``"dflash_draft."`` for the DFlash draft,
+    ``"mtp_module."`` for the MTP head. Matching is on the dotted parameter path, so an
+    outer wrapper prefix (``_fsdp_wrapped_module.dflash_draft.fc.weight``) still routes to
+    the right bucket.
+
+    Frozen params are dropped, which is what keeps a frozen base (drafter SFT) or a frozen
+    draft (rollout-only) out of the other side's clip. The test is ``requires_grad`` rather
+    than the presence of a gradient because each bucket's norm is reduced by its own
+    collective: ``requires_grad`` is set identically on every rank, whereas a gradient can
+    be missing on one rank alone for a step (the draft's loss is skipped when a rank's
+    micro-batches sample no anchor), which would leave the ranks calling different
+    collectives and hang. A param in the bucket without a gradient simply contributes 0.
+
+    Returns ``(base_params, {prefix: aux_params})``. Buckets may be empty.
+    """
+    aux_prefixes = tuple(aux_prefixes)
+    base: list[nn.Parameter] = []
+    aux: dict[str, list[nn.Parameter]] = {prefix: [] for prefix in aux_prefixes}
+    for name, param in module.named_parameters():
+        if not param.requires_grad:
+            continue
+        for prefix in aux_prefixes:
+            if name.startswith(prefix) or f".{prefix}" in name:
+                aux[prefix].append(param)
+                break
+        else:
+            base.append(param)
+    return base, aux
+
+
+class IsolatedGradNorms(NamedTuple):
+    """Independently clipped gradient norms for the base model and each aux submodule.
+
+    ``base`` is ``None`` when the base model has no trainable param at all (drafter-only SFT
+    with a frozen base). ``aux`` only holds prefixes that are trainable. The param buckets
+    are returned alongside so the caller can drop one side's gradients (e.g. on a non-finite
+    norm) without touching the other's.
+    """
+
+    base: Optional[torch.Tensor]
+    aux: dict[str, torch.Tensor]
+    base_params: list[nn.Parameter]
+    aux_params: dict[str, list[nn.Parameter]]
+
+
+def clip_grad_norm_isolated(
+    module: nn.Module,
+    base_max_norm: float,
+    aux_max_norms: dict[str, float],
+    norm_type: float = 2.0,
+    clip_fn: Optional[Callable[..., torch.Tensor]] = None,
+) -> IsolatedGradNorms:
+    """Clip the base model and each auxiliary submodule under *separate* global norms.
+
+    A single ``clip_grad_norm_`` over the whole module computes one norm across the
+    concatenation of every gradient and rescales all of them by one coefficient. When an
+    auxiliary submodule optimizes its own loss (the DFlash draft distilling the policy, the
+    MTP head), that couples the two: the aux gradients dominate the joint norm, so the
+    coefficient ``min(1, max_norm / ||g||)`` applied to the *policy* is set by the aux
+    module's gradient magnitude rather than its own. Clipping per module removes the
+    coupling while leaving each side's own clip semantics unchanged.
+
+    Requires per-parameter gradients (FSDP2 / DTensor or plain tensors). FSDP1 flattens
+    gradients into per-wrapper flat params and needs ``FSDP.clip_grad_norm_`` for the
+    cross-rank reduction, which cannot be restricted to a subset -- callers must reject
+    that combination before calling this.
+
+    ``clip_fn(params, max_norm, norm_type)`` computes and applies one bucket's norm; it
+    defaults to :func:`fsdp2_clip_grad_norm_`, which only works when every gradient lives
+    on a single device mesh. Engines that shard part of the model on a second mesh (VeOmni
+    expert parallel: experts on ``ep_fsdp``, dense params on ``dp_shard_sp``) must pass
+    their own mesh-aware implementation, since the default's single ``torch.stack`` over
+    per-parameter norms is rejected across meshes.
+    """
+    clip_fn = clip_fn or fsdp2_clip_grad_norm_
+    base_params, aux_params = split_params_by_aux_prefix(module, tuple(aux_max_norms))
+    base_norm = None
+    if base_params:
+        base_norm = clip_fn(base_params, max_norm=base_max_norm, norm_type=norm_type)
+    aux_norms = {
+        prefix: clip_fn(params, max_norm=aux_max_norms[prefix], norm_type=norm_type)
+        for prefix, params in aux_params.items()
+        if params
+    }
+    return IsolatedGradNorms(base=base_norm, aux=aux_norms, base_params=base_params, aux_params=aux_params)
+
+
 def layered_summon_lora_params(fsdp_module) -> OrderedDict:
     from peft.utils.save_and_load import get_peft_model_state_dict
 
@@ -1056,7 +1159,11 @@ def fsdp2_sharded_save_to_cpu(
         global_spec: DTensorSpec of the first parameter (used to verify global rules during loading)
     """
     cpu_sharded_state = {}
-    global_spec = None  # Record global sharding rules (all parameters follow the same spec)
+    # Reference spec from the first DTensor param, used only as a coarse
+    # device_mesh guard at load time. Per-parameter placements may differ
+    # (e.g. MoE expert weights under expert parallelism), so each param's own
+    # spec is stored alongside its shard below and validated individually.
+    global_spec = None
 
     for param_name, param in model.named_parameters():
         # Only process sharded parameters of DTensor type (core parameters of FSDP2)
@@ -1119,10 +1226,18 @@ def fsdp2_sharded_load_from_cpu(
 
         # Handle different parameter types: DTensor sharded parameters vs. regular parameters
         if isinstance(param, DTensor):
-            # 1. Verify sharding rule consistency (placements must match original Spec)
+            # 1. Verify sharding rule consistency against THIS parameter's own
+            # current spec — not a single global spec. Models with expert
+            # parallelism (MoE) shard the fused expert weights
+            # (e.g. mlp.experts.gate_up_proj) with different placements than
+            # the attention/dense params, so a global-spec comparison spuriously
+            # fails. The saved shard only has to match the layout of the tensor
+            # we copy_ it back into, which is exactly ``param._spec``.
             assert saved_spec is not None, f"DTensorSpec missing in saved state for parameter {param_name}"
-            assert saved_spec.placements == target_spec.placements, (
-                f"Sharding strategy mismatch for parameter {param_name} (conflicts with global rules)!"
+            current_spec = param._spec
+            assert saved_spec.placements == current_spec.placements, (
+                f"Sharding strategy mismatch for parameter {param_name}: "
+                f"saved placements {saved_spec.placements} != current {current_spec.placements}."
             )
 
             # 2. Move CPU shard data to the current GPU (device of param._local_tensor)
